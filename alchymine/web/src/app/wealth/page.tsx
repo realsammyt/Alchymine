@@ -674,9 +674,11 @@ export default function WealthPage() {
   const userId = user?.id ?? null;
   const { data: intake } = useIntake(userId);
   const hasIntake = !!(intake?.intentions?.length || intake?.intention);
-  const { status: reportStatus } = useReportStatus();
-  const intakeIntentions =
-    intake?.intentions ?? (intake?.intention ? [intake.intention] : []);
+  const { status: reportStatus } = useReportStatus(user?.id);
+  const intakeIntentions = useMemo(
+    () => intake?.intentions ?? (intake?.intention ? [intake.intention] : []),
+    [intake?.intentions, intake?.intention],
+  );
 
   // Fetch the stored profile — populated by the report pipeline after
   // generation completes.  Wealth endpoints require computed data (life_path,

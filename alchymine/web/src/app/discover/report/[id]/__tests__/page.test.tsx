@@ -1,5 +1,7 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import ReportPage from "../page";
+import { downloadReportPdf, getReport } from "@/lib/api";
+import { PlanGateError } from "@/lib/planGate";
 
 jest.mock("next/navigation", () => ({
   useRouter: jest.fn().mockReturnValue({ push: jest.fn(), replace: jest.fn() }),
@@ -18,14 +20,20 @@ jest.mock("@/lib/api", () => ({
     updated_data: {},
     narrative: null,
   }),
+  downloadReportPdf: jest.fn(),
   ApiError: class ApiError extends Error {
-    status: number;
-    constructor(message: string, status: number) {
+    constructor(
+      public status: number,
+      message: string,
+    ) {
       super(message);
-      this.status = status;
     }
   },
 }));
+
+const { ApiError } = jest.requireMock("@/lib/api");
+const downloadMock = downloadReportPdf as jest.Mock;
+const getReportMock = getReport as jest.Mock;
 
 jest.mock("@/components/shared/Card", () => {
   return function MockCard({ children }: { children: React.ReactNode }) {
@@ -67,6 +75,13 @@ jest.mock("@/lib/AuthContext", () => ({
   }),
 }));
 
+// The hero fetches art on its own; it is not what these tests cover.
+jest.mock("@/components/report/ReportHero", () => {
+  return function MockReportHero() {
+    return null;
+  };
+});
+
 jest.mock("@/components/shared/SupplementModal", () => {
   return function MockSupplementModal() {
     return null;
@@ -92,40 +107,78 @@ describe("ReportPage", () => {
   });
 });
 
-describe("ReportPage PDF download states", () => {
-  const UPGRADE_BODY = {
-    detail: {
-      code: "plan_upgrade_required",
-      message: "Report downloads are part of a paid plan. Upgrade to get the PDF.",
-      retry_at: null,
-      meter: null,
-      plan: "free",
-      upgrade_url: "/pricing",
-    },
-  };
-
-  function fetchReturning(status: number, body: unknown): jest.Mock {
-    const res = { status, ok: status >= 200 && status < 300, json: async () => body };
-    return jest.fn().mockResolvedValue({
-      ...res,
-      clone: () => res,
-      blob: async () => new Blob(["pdf"]),
+describe("ReportPage load states", () => {
+  afterEach(() => {
+    getReportMock.mockReset();
+    getReportMock.mockResolvedValue({
+      id: "test-report-123",
+      status: "complete",
+      profile_summary: null,
     });
-  }
+  });
+
+  it("shows fixed copy for a failed report, never the stored error", async () => {
+    getReportMock.mockResolvedValue({
+      id: "test-report-123",
+      status: "failed",
+      result: null,
+      error: "Traceback: KeyError 'birth_date'",
+    });
+
+    render(<ReportPage />);
+
+    expect(await screen.findByText(/could not be finished/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Traceback|KeyError/)).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /back to dashboard/i })).toHaveAttribute(
+      "href",
+      "/dashboard",
+    );
+  });
+
+  it("retries loading the same report instead of starting over", async () => {
+    getReportMock.mockRejectedValueOnce(new ApiError(500, "HTTP 500"));
+
+    render(<ReportPage />);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/couldn't load your report/i);
+    expect(screen.queryByText("HTTP 500")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /try again/i }));
+
+    expect(await screen.findByText(/Report Generated/)).toBeInTheDocument();
+    expect(getReportMock).toHaveBeenLastCalledWith("test-report-123", expect.any(AbortSignal));
+  });
+});
+
+describe("ReportPage PDF download states", () => {
+  beforeEach(() => {
+    downloadMock.mockReset();
+  });
 
   afterEach(() => {
     jest.restoreAllMocks();
   });
 
+  async function clickExport() {
+    render(<ReportPage />);
+    const button = await screen.findByRole("button", { name: /export pdf/i });
+    await act(async () => {
+      fireEvent.click(button);
+    });
+  }
+
   it("renders an upsell rather than an alert when the plan cannot download", async () => {
     // The old handler called window.alert, which a screen reader cannot
     // place in the page and which gives the user nowhere to click.
     const alertSpy = jest.spyOn(window, "alert").mockImplementation(() => {});
-    global.fetch = fetchReturning(402, UPGRADE_BODY) as unknown as typeof fetch;
+    downloadMock.mockRejectedValue(
+      new PlanGateError(
+        "plan_upgrade_required",
+        "Report downloads are part of a paid plan. Upgrade to get the PDF.",
+      ),
+    );
 
-    render(<ReportPage />);
-    const button = await screen.findByRole("button", { name: /export pdf/i });
-    fireEvent.click(button);
+    await clickExport();
 
     expect(
       await screen.findByText(/Report downloads are part of a paid plan/),
@@ -137,13 +190,46 @@ describe("ReportPage PDF download states", () => {
     expect(alertSpy).not.toHaveBeenCalled();
   });
 
+  it("treats a 404 as a PDF still being prepared and retries that download", async () => {
+    downloadMock.mockRejectedValue(new ApiError(404, "HTTP 404"));
+
+    await clickExport();
+
+    const status = await screen.findByText(/still being prepared/i);
+    expect(status.closest("[role]")).toHaveAttribute("role", "status");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    const createUrl = jest.fn().mockReturnValue("blob:report");
+    URL.createObjectURL = createUrl;
+    URL.revokeObjectURL = jest.fn();
+    jest.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    downloadMock.mockResolvedValueOnce(new Blob(["pdf"]));
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /try the download again/i }));
+    });
+
+    expect(downloadMock).toHaveBeenCalledTimes(2);
+    expect(downloadMock).toHaveBeenLastCalledWith("test-report-123");
+    expect(createUrl).toHaveBeenCalled();
+    expect(screen.queryByText(/still being prepared/i)).not.toBeInTheDocument();
+  });
+
   it("keeps a real failure as an alert, not an upsell", async () => {
-    global.fetch = fetchReturning(404, { detail: "not ready" }) as unknown as typeof fetch;
+    downloadMock.mockRejectedValue(new ApiError(500, "HTTP 500"));
 
-    render(<ReportPage />);
-    fireEvent.click(await screen.findByRole("button", { name: /export pdf/i }));
+    await clickExport();
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(/not ready yet/i);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/did not go through/i);
     expect(screen.queryByRole("link", { name: /see plans/i })).not.toBeInTheDocument();
+  });
+
+  it("says when the server could not be reached", async () => {
+    downloadMock.mockRejectedValue(new TypeError("Failed to fetch"));
+
+    await clickExport();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/could not reach the server/i);
+    expect(screen.queryByText(/Failed to fetch/)).not.toBeInTheDocument();
   });
 });

@@ -8,6 +8,7 @@ import Button from "@/components/shared/Button";
 import SystemCoachBanner from "@/components/chat/SystemCoachBanner";
 import DailyProtocol from "@/components/practice/DailyProtocol";
 import PracticeRhythm from "@/components/practice/PracticeRhythm";
+import PurposeCard from "@/components/purpose/PurposeCard";
 import ProtocolSettings from "@/components/practice/ProtocolSettings";
 import { useApi } from "@/lib/useApi";
 import { localDayKey } from "@/lib/localDay";
@@ -142,7 +143,7 @@ function PracticeInner() {
   const handleLogged = useCallback(() => setLogNonce((n) => n + 1), []);
 
   return (
-    <main className="min-h-screen px-4 sm:px-6 lg:px-8 py-8 sm:py-12">
+    <main id="main-content" className="min-h-screen px-4 sm:px-6 lg:px-8 py-8 sm:py-12">
       <div className="max-w-3xl mx-auto flex flex-col gap-8">
         <header className="flex flex-col gap-2">
           <h1 className="font-display text-2xl sm:text-3xl font-medium text-text">
@@ -175,6 +176,7 @@ function PracticeInner() {
             A saved change clears the stored protocol server-side, so
             reading today again is what makes the setting visible now
             rather than tomorrow. */}
+        <PurposeCard surface="practice" />
         <ProtocolSettings onSaved={today.refetch} />
 
         <SystemCoachBanner systemKey="practice" />

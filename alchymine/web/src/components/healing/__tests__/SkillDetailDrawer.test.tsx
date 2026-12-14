@@ -1,5 +1,5 @@
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
-import SkillDetailDrawer from "../SkillDetailDrawer";
+import SkillDetailDrawer, { modalityLabel } from "../SkillDetailDrawer";
 import { getHealingSkill } from "@/lib/api";
 import type { HealingSkill } from "@/lib/api";
 
@@ -88,10 +88,16 @@ describe("SkillDetailDrawer", () => {
       screen.getByText(/evidence-based breathing pattern/),
     ).toBeInTheDocument();
     expect(screen.getByText("6 min")).toBeInTheDocument();
-    expect(screen.getByText("breathwork")).toBeInTheDocument();
+    expect(screen.getByText("Breathwork")).toBeInTheDocument();
     expect(
       screen.getByText("Moderate (Controlled Studies)"),
     ).toBeInTheDocument();
+  });
+
+  it("explains limited evidence without assuming a particular study design", async () => {
+    await openWith({ ...mockSkill, evidence_rating: "C" });
+    expect(screen.getByText("Limited (indirect or preliminary)")).toBeVisible();
+    expect(screen.getByText(/editorial estimate/i)).toHaveTextContent(/stop at any time/i);
   });
 
   it("renders all steps as an ordered list", async () => {
@@ -259,5 +265,121 @@ describe("SkillDetailDrawer attribution", () => {
     expect(screen.getByTestId("skill-attribution").className).toContain(
       "break-words",
     );
+  });
+});
+
+// ── Safety order, stale data, closed state ──────────────────────────
+
+describe("SkillDetailDrawer behaviour", () => {
+  beforeEach(() => {
+    (getHealingSkill as jest.Mock).mockResolvedValue(mockSkill);
+  });
+
+  afterEach(() => {
+    jest.clearAllMocks();
+    document.body.style.overflow = "";
+  });
+
+  it("puts the contraindications before the steps", async () => {
+    await openWith(mockSkill);
+
+    const cautions = screen.getByTestId("skill-cautions");
+    const steps = screen.getByRole("list", { name: "Practice steps" });
+    expect(
+      cautions.compareDocumentPosition(steps) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(cautions).toHaveTextContent("Check before you start");
+  });
+
+  it("omits the cautions block when there are none", async () => {
+    await openWith({ ...mockSkill, contraindications: [] });
+    expect(screen.queryByTestId("skill-cautions")).not.toBeInTheDocument();
+  });
+
+  it("passes an abort signal so a superseded request is cancelled", async () => {
+    await openWith(mockSkill);
+    expect(getHealingSkill).toHaveBeenCalledWith(
+      mockSkill.name,
+      expect.any(AbortSignal),
+    );
+  });
+
+  it("shows an error without the previous skill, and recovers on retry", async () => {
+    const { rerender } = render(
+      <SkillDetailDrawer skillName={mockSkill.name} onClose={jest.fn()} />,
+    );
+    await screen.findByText(mockSkill.title);
+
+    (getHealingSkill as jest.Mock).mockRejectedValueOnce(
+      new Error("Skill not found: other"),
+    );
+    rerender(<SkillDetailDrawer skillName="other" onClose={jest.fn()} />);
+
+    expect(await screen.findByTestId("drawer-error")).toHaveTextContent(
+      "Skill not found: other",
+    );
+    // Nothing from the skill that was open before.
+    expect(screen.queryByText(mockSkill.title)).not.toBeInTheDocument();
+    expect(screen.queryByText(mockSkill.steps[0])).not.toBeInTheDocument();
+    expect(screen.queryByTestId("skill-attribution")).not.toBeInTheDocument();
+
+    (getHealingSkill as jest.Mock).mockResolvedValueOnce({
+      ...externalSkill,
+      name: "other",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+
+    expect(await screen.findByText(externalSkill.title)).toBeInTheDocument();
+    expect(screen.queryByTestId("drawer-error")).not.toBeInTheDocument();
+  });
+
+  it("is invisible when closed, so nothing in it can take focus off screen", () => {
+    render(<SkillDetailDrawer skillName={null} onClose={jest.fn()} />);
+    expect(screen.getByTestId("skill-detail-drawer")).toHaveClass("invisible");
+  });
+
+  it("renders into document.body, outside any animated ancestor", async () => {
+    const { container } = render(
+      <div style={{ transform: "translateY(10px)" }}>
+        <SkillDetailDrawer skillName={mockSkill.name} onClose={jest.fn()} />
+      </div>,
+    );
+    await screen.findByText(mockSkill.title);
+    expect(
+      container.querySelector('[data-testid="skill-detail-drawer"]'),
+    ).toBeNull();
+    expect(screen.getByTestId("skill-detail-drawer").parentElement).toBe(
+      document.body,
+    );
+  });
+
+  it("restores the page's own overflow and the opener's focus on close", async () => {
+    document.body.style.overflow = "clip";
+    const opener = document.createElement("button");
+    document.body.appendChild(opener);
+    opener.focus();
+
+    const { rerender } = render(
+      <SkillDetailDrawer skillName={mockSkill.name} onClose={jest.fn()} />,
+    );
+    await screen.findByText(mockSkill.title);
+    expect(document.body.style.overflow).toBe("hidden");
+
+    rerender(<SkillDetailDrawer skillName={null} onClose={jest.fn()} />);
+    expect(document.body.style.overflow).toBe("clip");
+    expect(document.activeElement).toBe(opener);
+    opener.remove();
+  });
+});
+
+describe("modalityLabel", () => {
+  it.each([
+    ["breathwork", "Breathwork"],
+    ["coherence_meditation", "Coherence meditation"],
+    ["pni_mapping", "PNI mapping"],
+    ["some-external-kind", "Some external kind"],
+  ])("%s reads as %s", (slug, label) => {
+    expect(modalityLabel(slug)).toBe(label);
   });
 });

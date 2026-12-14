@@ -22,6 +22,8 @@ import {
   OutcomeSummary,
 } from "@/lib/api";
 import SpiralBanner from "@/components/healing/SpiralBanner";
+import SkillLibrary from "@/components/healing/SkillLibrary";
+import { modalityLabel } from "@/components/healing/SkillDetailDrawer";
 import { useApi, useIntake, useReportStatus } from "@/lib/useApi";
 import { useAuth } from "@/lib/AuthContext";
 import ProtectedRoute from "@/components/shared/ProtectedRoute";
@@ -459,7 +461,7 @@ export default function HealingPage() {
   const isDemoUser = user?.email === DEMO_ACCOUNT_EMAIL;
   const { data: intake } = useIntake(user?.id);
   const hasIntake = !!(intake?.intentions?.length || intake?.intention);
-  const { status: reportStatus } = useReportStatus();
+  const { status: reportStatus } = useReportStatus(user?.id);
 
   // Fetch modalities from API
   const modalities = useApi<ModalityListResponse>(
@@ -481,7 +483,6 @@ export default function HealingPage() {
     [user?.id ?? ""],
   );
 
-  // Use API modalities if available, otherwise show hardcoded list
   const modalityList = modalities.data?.modalities ?? [];
 
   // Demo streak (would come from API in production)
@@ -501,6 +502,8 @@ export default function HealingPage() {
               <div className="card-surface border border-accent/10 p-5">
                 <h2
                   id="crisis-heading"
+                  tabIndex={-1}
+                  style={{ scrollMarginTop: "5rem" }}
                   className="font-display text-lg font-light text-text/80 mb-2 flex items-center gap-3"
                 >
                   <span
@@ -562,6 +565,12 @@ export default function HealingPage() {
                 protocols.
               </p>
             </header>
+          </MotionReveal>
+
+          {/* Skills browser: first thing after the header, so /healing#skills
+              and a first visit both land on something to do. */}
+          <MotionReveal delay={0.06}>
+            <SkillLibrary />
           </MotionReveal>
 
           {/* Spiral Recommendation Banner — personalized system routing */}
@@ -858,53 +867,24 @@ export default function HealingPage() {
                 loadingText="Loading modalities..."
                 onRetry={modalities.refetch}
               >
+                {/* Reference only: these cards do nothing when clicked, so
+                    they do not look clickable. The practices themselves are
+                    in the browser near the top of the page. */}
                 <MotionStagger className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-4">
-                  {(modalityList.length > 0
-                    ? modalityList.map((mod) => ({
-                        key: mod.name,
-                        icon: getModalityIcon(mod.name),
-                        name: mod.name,
-                        sub: mod.category,
-                        badge: mod.evidence_level,
-                        dim: false,
-                      }))
-                    : [
-                        "Breathwork",
-                        "Coherence Meditation",
-                        "Language Awareness",
-                        "Resilience Training",
-                        "Sound Healing",
-                        "Somatic Practice",
-                        "Nature Healing",
-                        "Sleep Healing",
-                      ].map((name) => ({
-                        key: name,
-                        icon: getModalityIcon(name),
-                        name,
-                        sub: null,
-                        badge: "Coming Soon",
-                        dim: true,
-                      }))
-                  ).map((item) => (
-                    <MotionStaggerItem key={item.key}>
-                      <div
-                        className={`card-surface p-4 hover:glow-teal hover:-translate-y-1 transition-all duration-500 ${
-                          item.dim ? "opacity-50" : "cursor-pointer"
-                        }`}
-                      >
+                  {modalityList.map((mod) => (
+                    <MotionStaggerItem key={mod.name}>
+                      <div className="card-surface p-4 h-full">
                         <div className="text-3xl mb-3" aria-hidden="true">
-                          {item.icon}
+                          {getModalityIcon(mod.name)}
                         </div>
                         <h3 className="font-body font-medium text-sm text-text/80">
-                          {item.name}
+                          {modalityLabel(mod.name)}
                         </h3>
-                        {item.sub && (
-                          <p className="font-body text-xs text-text/40 mt-1">
-                            {item.sub}
-                          </p>
-                        )}
-                        <span className="font-body text-[0.7rem] tracking-wider uppercase inline-block mt-2 px-2 py-0.5 bg-white/5 text-text/30 rounded-full">
-                          {item.badge}
+                        <p className="font-body text-xs text-text/60 mt-1">
+                          {mod.category}
+                        </p>
+                        <span className="font-body text-[0.7rem] tracking-wider uppercase inline-block mt-2 px-2 py-0.5 bg-white/5 text-text/60 rounded-full">
+                          {mod.evidence_level}
                         </span>
                       </div>
                     </MotionStaggerItem>
@@ -934,19 +914,19 @@ export default function HealingPage() {
           )}
 
           {/* Bottom spacing to prevent fixed footer overlap */}
-          <div className="h-12" aria-hidden="true" />
+          <div className="h-24" aria-hidden="true" />
         </div>
       </main>
 
       {/* Fixed "Need Support?" safety link — always accessible, non-intrusive */}
       <div
-        className="fixed bottom-4 right-4 z-50"
+        className="fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] left-3 lg:bottom-6 lg:left-[17rem] z-40"
         role="complementary"
         aria-label="Crisis support resources"
       >
         <a
           href="#crisis-heading"
-          className="font-body text-xs text-text/30 hover:text-text/60 transition-colors duration-200 flex items-center gap-1.5 bg-bg/80 backdrop-blur-sm px-3 py-2 rounded-full border border-white/5 hover:border-white/10"
+          className="font-body text-sm text-text hover:text-primary-light flex items-center gap-1.5 bg-surface px-4 min-h-[44px] rounded-full border border-white/30 shadow-lg focus-visible:ring-2 focus-visible:ring-primary-light"
           aria-label="Need support? Jump to crisis resources"
         >
           <span aria-hidden="true">

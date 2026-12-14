@@ -3,7 +3,7 @@
 import { useId, useState } from "react";
 import Link from "next/link";
 import Card from "@/components/shared/Card";
-import Button from "@/components/shared/Button";
+import PurposeCard from "@/components/purpose/PurposeCard";
 import ProtectedRoute from "@/components/shared/ProtectedRoute";
 import { useApi, useIntake } from "@/lib/useApi";
 import { useAuth } from "@/lib/AuthContext";
@@ -298,7 +298,6 @@ function QuickActionCard({
   return (
     <Link
       href={href}
-      aria-label={`${label} — ${description}`}
       className={`group block ${accentBg} border ${accentBorder} rounded-xl p-4 text-center transition-all duration-300 hover:-translate-y-0.5 hover:brightness-110 touch-target`}
     >
       <div
@@ -309,7 +308,7 @@ function QuickActionCard({
       <div className={`font-display text-sm font-medium ${accentText}`}>
         {label}
       </div>
-      <div className="text-xs font-body text-text/40 mt-0.5">{description}</div>
+      <div className="text-xs font-body text-text/75 mt-0.5">{description}</div>
     </Link>
   );
 }
@@ -569,46 +568,26 @@ export default function DashboardPage() {
             // ── Empty state ─────────────────────────────────────────
             <div className="px-4 sm:px-6 lg:px-8 py-12 sm:py-16">
               <div className="max-w-4xl mx-auto space-y-8">
-                <MotionReveal delay={0.1} y={16}>
-                  <div className="card-surface-elevated glow-gold text-center px-6 py-16 sm:px-12">
-                    {/* Decorative orb */}
-                    <div
-                      className="w-20 h-20 mx-auto mb-8 rounded-full bg-primary/[0.08] border border-primary/[0.15] flex items-center justify-center"
-                      aria-hidden="true"
-                    >
-                      <svg
-                        className="w-9 h-9 text-primary/60"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="1.5"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      >
-                        <path d="M12 2L2 7l10 5 10-5-10-5z" />
-                        <path d="M2 17l10 5 10-5" />
-                        <path d="M2 12l10 5 10-5" />
-                      </svg>
-                    </div>
-
-                    <p className="text-xs font-body font-medium text-primary/70 uppercase tracking-[0.2em] mb-4">
-                      Welcome to Alchymine
-                    </p>
-                    <h1 className="font-display text-display-md font-light mb-3">
-                      Welcome,{" "}
-                      <span className="text-gradient-gold">{displayName}</span>
-                    </h1>
-                    <hr className="rule-gold my-6 max-w-[60px] mx-auto" />
-                    <p className="font-body text-text/40 max-w-md mx-auto mb-10 leading-relaxed">
-                      Complete your intake assessment to begin tracking your
-                      transformation journey across all five Alchymine systems.
-                    </p>
-                    <Link href="/discover/intake">
-                      <Button size="lg">Start Your Journey</Button>
+                <div>
+                  <h1 className="font-display text-display-md text-text [overflow-wrap:anywhere]">
+                    Welcome, {displayName}
+                  </h1>
+                </div>
+                <PurposeCard surface="dashboard" />
+                <section className="flex flex-wrap items-center justify-between gap-4 border-y border-white/15 py-6">
+                  <div className="max-w-lg">
+                    <h2 className="font-display text-2xl mb-1">Explore your strengths</h2>
+                    <p className="text-text/75">Get a free summary after 20 questions. You can skip the profile and keep a private download.</p>
+                  </div>
+                  <div className="flex flex-wrap gap-x-6">
+                    <Link href="/discover/assessment" className="inline-flex min-h-[44px] items-center text-primary-light underline underline-offset-4">
+                      Take the assessment
+                    </Link>
+                    <Link href="/discover/intake" className="inline-flex min-h-[44px] items-center text-primary-light underline underline-offset-4">
+                      Build a profile
                     </Link>
                   </div>
-                </MotionReveal>
-
+                </section>
                 {/* Five system cards */}
                 <MotionReveal delay={0.25} y={16}>
                   <div>
@@ -728,9 +707,12 @@ export default function DashboardPage() {
                       Welcome back,{" "}
                       <span className="text-gradient-gold">{displayName}</span>
                     </h1>
-                    <p className="font-body text-text/40 text-sm mt-2">
+                    <p className="font-body text-text/75 text-sm mt-2">
                       Your journey across all five Alchymine systems
                     </p>
+                    <Link href="/discover/assessment" className="inline-flex min-h-11 items-center text-sm text-primary-light underline underline-offset-4">
+                      Reopen your free assessment
+                    </Link>
                     <hr className="rule-gold mt-6 max-w-[80px] mx-auto" />
                   </div>
                 </MotionReveal>
@@ -741,6 +723,7 @@ export default function DashboardPage() {
                     tab has not stopped being someone with a protocol
                     today. It renders nothing unless there is something
                     left to return to. */}
+                <PurposeCard surface="dashboard" />
                 <PracticeNudge />
 
                 {/* ── Tab Navigation ───────────────────────────────── */}

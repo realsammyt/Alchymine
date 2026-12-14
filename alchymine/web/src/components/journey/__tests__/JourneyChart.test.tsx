@@ -69,6 +69,25 @@ describe("describeJourneyDay", () => {
   });
 });
 
+function buildWindow(count: number, endDayKey = "2026-08-18"): JourneyDay[] {
+  const [year, month, date] = endDayKey.split("-").map(Number);
+  return Array.from({ length: count }, (_, index) => {
+    const current = new Date(year, month - 1, date - (count - 1 - index));
+    const key = [
+      current.getFullYear(),
+      String(current.getMonth() + 1).padStart(2, "0"),
+      String(current.getDate()).padStart(2, "0"),
+    ].join("-");
+    return day({
+      day_key: key,
+      completed: index % 3 === 0 ? (index % 4) + 1 : 0,
+      purposes: index % 3 === 0 ? ["steadiness"] : [],
+      loops: index % 5 === 0 ? 1 : 0,
+      average_shift: index % 5 === 0 ? 1 : null,
+    });
+  });
+}
+
 describe("JourneyChart", () => {
   const week: JourneyDay[] = [
     day({ day_key: "2026-08-12" }),
@@ -139,5 +158,65 @@ describe("JourneyChart", () => {
     expect(
       screen.getByText(/Tuesday 18 August: 1 practice completed\./),
     ).toBeInTheDocument();
+  });
+
+  it("fits 7-day and 30-day windows without forcing horizontal overflow (#331)", () => {
+    for (const count of [7, 30]) {
+      const { container, unmount } = render(
+        <JourneyChart days={buildWindow(count)} />,
+      );
+
+      const section = container.querySelector("section");
+      expect(section).toHaveClass("min-w-0");
+
+      const scroller = container.querySelector<HTMLElement>(".overflow-x-auto");
+      expect(scroller).not.toBeNull();
+      expect(scroller).toHaveClass("relative");
+      expect(scroller).not.toHaveAttribute("tabindex");
+
+      const track = scroller?.firstElementChild as HTMLElement | null;
+      expect(track).not.toBeNull();
+      expect(track?.style.minWidth).toBe("");
+
+      const list = screen.getByRole("list");
+      expect(list.style.gap).toBe(count === 30 ? "2px" : "3px");
+
+      const items = screen.getAllByRole("listitem");
+      expect(items).toHaveLength(count);
+      for (const item of items) {
+        expect(item).toHaveClass("relative", "min-w-0");
+        expect(item.style.minWidth).toBe("");
+      }
+
+      // Start, middle, and end axis labels stay single-line and legible.
+      const labelRow = track?.lastElementChild as HTMLElement | null;
+      expect(labelRow?.querySelectorAll("span.whitespace-nowrap")).toHaveLength(
+        3,
+      );
+
+      unmount();
+    }
+  });
+
+  it("keeps the 90-day window inside a keyboard-accessible scrollable region (#331)", () => {
+    const { container } = render(<JourneyChart days={buildWindow(90)} />);
+
+    const region = screen.getByRole("region", {
+      name: /90-day practice and integration chart/i,
+    });
+    expect(region).toHaveClass("relative", "overflow-x-auto");
+    expect(region).toHaveClass("focus-visible:ring-primary/60");
+    expect(region).toHaveAttribute("tabindex", "0");
+
+    const track = region.firstElementChild as HTMLElement | null;
+    expect(track?.style.minWidth).toBe("1167px");
+
+    const items = screen.getAllByRole("listitem");
+    expect(items).toHaveLength(90);
+    expect(items[0]).toHaveClass("relative");
+    expect(items[0].style.minWidth).toBe("10px");
+
+    // Card itself stays bounded so document.scrollWidth cannot grow.
+    expect(container.querySelector("section")).toHaveClass("min-w-0");
   });
 });

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 
-import { generateArt, artImageUrl } from "@/lib/artApi";
+import { fetchImageBlobUrl, generateArt } from "@/lib/artApi";
 
 interface ReportHeroProps {
   reportId: string;
@@ -20,26 +20,6 @@ const INITIAL_STATE: HeroState = {
   imageObjectUrl: null,
   prompt: null,
 };
-
-/**
- * Fetch the protected image bytes and return an object URL.
- *
- * The image GET endpoint requires the same auth as every other API
- * call, so we cannot put the URL directly into an <img src=...>. Instead
- * we fetch the bytes with credentials and create a blob URL.
- */
-async function fetchImageBlobUrl(imageId: string): Promise<string | null> {
-  const url = artImageUrl(imageId);
-  const headers: Record<string, string> = {};
-  if (typeof window !== "undefined") {
-    const token = window.localStorage.getItem("access_token");
-    if (token) headers["Authorization"] = `Bearer ${token}`;
-  }
-  const res = await fetch(url, { headers, credentials: "include" });
-  if (!res.ok) return null;
-  const blob = await res.blob();
-  return URL.createObjectURL(blob);
-}
 
 export default function ReportHero({ reportId, userId }: ReportHeroProps) {
   const [state, setState] = useState<HeroState>(INITIAL_STATE);

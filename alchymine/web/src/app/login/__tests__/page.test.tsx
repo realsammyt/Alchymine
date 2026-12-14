@@ -20,6 +20,7 @@ jest.mock("next/link", () => {
 });
 
 jest.mock("next/navigation", () => ({
+  useSearchParams: () => new URLSearchParams(),
   useRouter: jest.fn().mockReturnValue({ push: jest.fn(), replace: jest.fn() }),
 }));
 

@@ -86,4 +86,51 @@ describe("ReportHero", () => {
       }),
     ).toBeInTheDocument();
   });
+
+  it("uses cookie credentials without stale localStorage Authorization headers", async () => {
+    window.localStorage.setItem("access_token", "stale-account-token");
+    const mockBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], {
+      type: "image/png",
+    });
+
+    const fetchMock = jest
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 201,
+        json: async () => ({
+          image_id: "img-999",
+          url: "/api/v1/art/img-999",
+          prompt: "Symbolic art",
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        blob: async () => mockBlob,
+      });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    try {
+      await act(async () => {
+        render(<ReportHero reportId="report-1" userId="user-1" />);
+      });
+
+      await waitFor(() => {
+        expect(
+          screen.getByRole("img", { name: /personalized symbolic illustration/i }),
+        ).toBeInTheDocument();
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      for (const [, init] of fetchMock.mock.calls as [string, RequestInit][]) {
+        expect(init.credentials).toBe("include");
+        const headers = (init.headers ?? {}) as Record<string, string>;
+        expect(headers.Authorization).toBeUndefined();
+        expect(headers.authorization).toBeUndefined();
+      }
+    } finally {
+      window.localStorage.clear();
+    }
+  });
 });

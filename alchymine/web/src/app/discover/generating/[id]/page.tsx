@@ -2,7 +2,9 @@
 
 import { useState, useEffect, useRef } from "react";
 import { useRouter, useParams } from "next/navigation";
+import Link from "next/link";
 import { getReport, ApiError } from "@/lib/api";
+import Button from "@/components/shared/Button";
 import { MotionReveal } from "@/components/shared/MotionReveal";
 
 const GENERATION_STEPS = [
@@ -70,6 +72,26 @@ function StepIcon({ icon, className }: { icon: string; className?: string }) {
   }
 }
 
+// Why polling stopped. Each one keeps the user on this same report: only a
+// report the server marked failed needs a new submission.
+type StopReason = "failed" | "timeout" | "unreachable" | "missing";
+
+const POLL_DELAY_MS = 4000;
+const MAX_POLL_DELAY_MS = 30000;
+const POLL_TIMEOUT_MS = 10 * 60 * 1000;
+const NETWORK_WARNING_THRESHOLD = 3;
+const MAX_NETWORK_FAILURES = 10;
+
+const STOP_MESSAGES: Record<StopReason, string> = {
+  failed:
+    "This report could not be finished. You can start a new one whenever you're ready.",
+  timeout:
+    "Your report is taking longer than usual. It's still on your account, so there's no need to submit again. You can check on it now or come back later.",
+  unreachable:
+    "We're having trouble reaching the server. Your report request was received, so there's no need to submit again. Check your connection, then check on it.",
+  missing: "We couldn't find this report on your account.",
+};
+
 export default function GeneratingPage() {
   const router = useRouter();
   const params = useParams();
@@ -77,12 +99,11 @@ export default function GeneratingPage() {
 
   const [currentStep, setCurrentStep] = useState(0);
   const [overallProgress, setOverallProgress] = useState(0);
-  const [error, setError] = useState<string | null>(null);
-  const [networkWarning, setNetworkWarning] = useState<string | null>(null);
-  const pollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [stopReason, setStopReason] = useState<StopReason | null>(null);
+  const [networkWarning, setNetworkWarning] = useState(false);
+  // Bumped by "Check again" to restart polling for this same report.
+  const [checkCount, setCheckCount] = useState(0);
   const animationRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const pollStartRef = useRef<number | null>(null);
-  const networkFailuresRef = useRef(0);
 
   // Animate through the visual steps
   useEffect(() => {
@@ -124,101 +145,88 @@ export default function GeneratingPage() {
   useEffect(() => {
     if (!reportId) return;
 
-    const POLL_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
-    const MAX_NETWORK_FAILURES = 10;
-    const NETWORK_WARNING_THRESHOLD = 3;
+    // Aborting on cleanup cancels the in-flight request and marks every
+    // later result stale, so nothing writes state or navigates afterwards.
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    let delay = POLL_DELAY_MS;
+    let failures = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
 
-    let delay = 4000; // Start at 4s, back off on 429
-    let stopped = false;
-    pollStartRef.current = Date.now();
-    networkFailuresRef.current = 0;
+    const stop = (reason: StopReason) => {
+      if (animationRef.current) clearInterval(animationRef.current);
+      setNetworkWarning(false);
+      setStopReason(reason);
+    };
 
     const poll = async () => {
-      if (stopped) return;
-
-      // Check poll timeout
-      if (Date.now() - (pollStartRef.current ?? 0) >= POLL_TIMEOUT_MS) {
-        console.error("[generating] poll timeout reached");
-        setError("Report generation timed out. Please try again.");
-        stopped = true;
-        if (animationRef.current) clearInterval(animationRef.current);
+      if (Date.now() - startedAt >= POLL_TIMEOUT_MS) {
+        stop("timeout");
         return;
       }
 
       try {
-        console.log("[generating] polling report", reportId, "delay:", delay);
-        const report = await getReport(reportId);
-        console.log("[generating] report status:", report.status);
+        const report = await getReport(reportId, controller.signal);
+        if (controller.signal.aborted) return;
         if (report.status === "complete") {
-          console.log("[generating] report complete — redirecting");
-          setOverallProgress(100);
-          stopped = true;
           if (animationRef.current) clearInterval(animationRef.current);
-          setTimeout(() => {
+          setOverallProgress(100);
+          timer = setTimeout(() => {
             router.push(`/discover/report/${reportId}`);
           }, 800);
           return;
-        } else if (report.status === "failed") {
-          const errorMsg =
-            report.error || "Report generation failed. Please try again.";
-          console.error("[generating] report failed:", errorMsg);
-          setError(errorMsg);
-          stopped = true;
-          if (animationRef.current) clearInterval(animationRef.current);
+        }
+        if (report.status === "failed") {
+          // The stored error is never shown: older rows can hold raw
+          // exception text.
+          stop("failed");
           return;
         }
-        // Reset delay and network failure count on success
-        delay = 4000;
-        networkFailuresRef.current = 0;
-        setNetworkWarning(null);
+        delay = POLL_DELAY_MS;
+        failures = 0;
+        setNetworkWarning(false);
       } catch (err) {
+        if (controller.signal.aborted) return;
         if (err instanceof ApiError && err.status === 202) {
-          console.log("[generating] still generating (202)");
-          networkFailuresRef.current = 0;
-          setNetworkWarning(null);
+          delay = POLL_DELAY_MS;
+          failures = 0;
+          setNetworkWarning(false);
         } else if (err instanceof ApiError && err.status === 429) {
-          // Rate limited — back off
-          delay = Math.min(delay * 2, 30000);
-          console.warn(
-            "[generating] rate limited (429), backing off to",
-            delay,
-          );
-          networkFailuresRef.current = 0;
-          setNetworkWarning(null);
+          delay = Math.min(delay * 2, MAX_POLL_DELAY_MS);
+        } else if (
+          err instanceof ApiError &&
+          [401, 403, 404].includes(err.status)
+        ) {
+          stop("missing");
+          return;
         } else {
-          // Network or unknown error
-          networkFailuresRef.current += 1;
-          const failures = networkFailuresRef.current;
-          console.error(
-            "[generating] polling error (failure #" + failures + "):",
-            err,
-          );
+          // Network drop, request timeout, browser abort or a 5xx: all
+          // temporary from here, so keep polling the same report.
+          failures += 1;
           if (failures >= MAX_NETWORK_FAILURES) {
-            setError(
-              "Unable to reach the server. Please check your connection and try again.",
-            );
-            stopped = true;
-            if (animationRef.current) clearInterval(animationRef.current);
+            stop("unreachable");
             return;
-          } else if (failures >= NETWORK_WARNING_THRESHOLD) {
-            setNetworkWarning(
-              "Having trouble reaching the server. Still trying...",
-            );
           }
+          if (failures >= NETWORK_WARNING_THRESHOLD) setNetworkWarning(true);
         }
       }
-      if (!stopped) {
-        pollRef.current = setTimeout(poll, delay);
-      }
+      timer = setTimeout(poll, delay);
     };
 
-    pollRef.current = setTimeout(poll, delay);
+    // A manual check asks now; the first visit gives the worker a head start.
+    timer = setTimeout(poll, checkCount === 0 ? delay : 0);
 
     return () => {
-      stopped = true;
-      if (pollRef.current) clearTimeout(pollRef.current);
+      controller.abort();
+      clearTimeout(timer);
     };
-  }, [reportId, router]);
+  }, [reportId, router, checkCount]);
+
+  const checkAgain = () => {
+    setStopReason(null);
+    setNetworkWarning(false);
+    setCheckCount((n) => n + 1);
+  };
 
   const step = GENERATION_STEPS[currentStep];
 
@@ -319,26 +327,47 @@ export default function GeneratingPage() {
           ))}
         </div>
 
-        {/* Network warning */}
-        {networkWarning && !error && (
-          <MotionReveal y={8}>
-            <div className="mt-8 p-4 rounded-xl card-surface text-sm font-body text-text/60">
-              <p>{networkWarning}</p>
-            </div>
-          </MotionReveal>
-        )}
+        {/* Network warning: the live region stays mounted so the
+            message is announced when it appears. */}
+        <div role="status" aria-live="polite">
+          {networkWarning && !stopReason && (
+            <MotionReveal y={8}>
+              <div className="mt-8 p-4 rounded-xl card-surface text-sm font-body text-text/60">
+                <p>Having trouble reaching the server. Still trying...</p>
+              </div>
+            </MotionReveal>
+          )}
+        </div>
 
-        {/* Error state */}
-        {error && (
+        {/* Stopped: check this same report again, or leave and come back */}
+        {stopReason && (
           <MotionReveal y={8}>
-            <div className="mt-8 p-4 rounded-xl card-surface text-sm font-body text-text/60">
-              <p className="mb-2">{error}</p>
-              <button
-                onClick={() => router.push("/discover/intake")}
-                className="text-primary hover:text-primary-light underline transition-colors duration-300 touch-target"
-              >
-                Start over
-              </button>
+            <div
+              role="alert"
+              className="mt-8 p-4 rounded-xl card-surface text-sm font-body text-text/60"
+            >
+              <p className="mb-4">{STOP_MESSAGES[stopReason]}</p>
+              <div className="flex flex-wrap items-center justify-center gap-4">
+                {(stopReason === "timeout" || stopReason === "unreachable") && (
+                  <Button size="sm" onClick={checkAgain}>
+                    Check again
+                  </Button>
+                )}
+                {stopReason === "failed" && (
+                  <Link
+                    href="/discover/intake"
+                    className="text-primary hover:text-primary-light underline transition-colors duration-300 touch-target"
+                  >
+                    Start a new report
+                  </Link>
+                )}
+                <Link
+                  href="/dashboard"
+                  className="text-primary hover:text-primary-light underline transition-colors duration-300 touch-target"
+                >
+                  Back to dashboard
+                </Link>
+              </div>
             </div>
           </MotionReveal>
         )}

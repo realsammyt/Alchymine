@@ -1,16 +1,17 @@
 "use client";
 
-import { useEffect, useRef, useCallback } from "react";
+import { useEffect, useRef, useCallback, useState } from "react";
+import { createPortal } from "react-dom";
 import { useApi } from "@/lib/useApi";
 import { getHealingSkill, HealingSkill } from "@/lib/api";
 import Button from "@/components/shared/Button";
 
 // ── Evidence rating display ─────────────────────────────────────────
 
-const EVIDENCE_LABELS: Record<string, { label: string; color: string }> = {
+export const EVIDENCE_LABELS: Record<string, { label: string; color: string }> = {
   A: { label: "Strong (RCT / Meta-Analytic)", color: "#22c55e" },
   B: { label: "Moderate (Controlled Studies)", color: "#eab308" },
-  C: { label: "Limited (Observational)", color: "#f97316" },
+  C: { label: "Limited (indirect or preliminary)", color: "#f97316" },
   D: { label: "Traditional / Anecdotal", color: "#a78bfa" },
 };
 
@@ -36,6 +37,21 @@ function EvidenceTag({ rating }: { rating: string }) {
       {info.label}
     </span>
   );
+}
+
+/**
+ * A modality slug as a reader would write it: `pni_mapping` becomes
+ * "PNI mapping". Derived rather than looked up, so a modality an
+ * external skills directory brings in still reads cleanly.
+ */
+export function modalityLabel(modality: string): string {
+  const text = modality
+    .split(/[_-]+/)
+    .filter(Boolean)
+    // PNI is the one acronym among the bundled modalities.
+    .map((word) => (word === "pni" ? "PNI" : word))
+    .join(" ");
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 // ── Attribution ──────────────────────────────────────────────────────
@@ -87,6 +103,7 @@ function SkillAttribution({ skill }: { skill: HealingSkill }) {
   );
 }
 
+
 // ── Props ────────────────────────────────────────────────────────────
 
 interface SkillDetailDrawerProps {
@@ -100,6 +117,8 @@ interface SkillDetailDrawerProps {
 
 // ── Component ────────────────────────────────────────────────────────
 
+const SECTION_LABEL = "font-body text-xs text-text/60 uppercase tracking-wider";
+
 export default function SkillDetailDrawer({
   skillName,
   onClose,
@@ -108,12 +127,31 @@ export default function SkillDetailDrawer({
   const open = skillName !== null;
   const drawerRef = useRef<HTMLDivElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
+  // Rendered into <body> so no transformed or faded ancestor (the page's
+  // reveal animations) can become the containing block of a fixed panel.
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []);
 
-  const { data: skill, loading, error } = useApi<HealingSkill>(
-    skillName ? (signal) => getHealingSkill(skillName) : null,
+  // The last skill asked for, kept through the close so the panel does
+  // not blank out while it slides away.
+  const lastNameRef = useRef(skillName);
+  if (skillName !== null) lastNameRef.current = skillName;
+
+  const {
+    data,
+    loading,
+    error,
+    refetch,
+  } = useApi<HealingSkill>(
+    skillName ? (signal) => getHealingSkill(skillName, signal) : null,
     [skillName],
   );
+  // useApi keeps its last value across requests, so a skill is shown only
+  // when it is the one asked for and the latest request for it succeeded.
+  const skill =
+    data && !loading && !error && data.name === lastNameRef.current
+      ? data
+      : null;
 
   // Close on Escape key
   const handleKeyDown = useCallback(
@@ -150,59 +188,58 @@ export default function SkillDetailDrawer({
     return () => document.removeEventListener("keydown", handleKeyDown);
   }, [handleKeyDown]);
 
-  // Lock body scroll and manage focus when open
+  // While open: lock page scroll, move focus in, and on close put both
+  // back the way they were found (another overlay may hold its own lock).
   useEffect(() => {
-    if (open) {
-      // Save current focus to restore on close
-      previousFocusRef.current = document.activeElement as HTMLElement;
-      document.body.style.overflow = "hidden";
-      // Move focus into the drawer after a brief delay for the
-      // slide transition to settle.
-      requestAnimationFrame(() => {
-        closeButtonRef.current?.focus();
-      });
-    } else {
-      document.body.style.overflow = "";
-      // Restore focus to the element that opened the drawer
-      previousFocusRef.current?.focus();
-    }
+    if (!open) return;
+    const opener = document.activeElement as HTMLElement | null;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const frame = requestAnimationFrame(() => closeButtonRef.current?.focus());
     return () => {
-      document.body.style.overflow = "";
+      cancelAnimationFrame(frame);
+      document.body.style.overflow = previousOverflow;
+      opener?.focus();
     };
   }, [open]);
 
-  return (
+  if (!mounted) return null;
+
+  return createPortal(
     <>
       {/* Backdrop */}
       {open && (
         <div
-          className="fixed inset-0 bg-black/50 backdrop-blur-sm z-40 transition-opacity"
+          className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[60] transition-opacity"
           onClick={onClose}
           data-testid="drawer-backdrop"
           aria-hidden="true"
         />
       )}
 
-      {/* Drawer panel */}
+      {/* Drawer panel. Closed, it is `invisible` once the slide ends, which
+          takes its links and buttons out of the tab order and the
+          accessibility tree instead of leaving them focusable off screen. */}
       <div
         ref={drawerRef}
         role="dialog"
         aria-modal={open}
         aria-label={skill?.title ?? "Skill details"}
-        className={`fixed top-0 right-0 h-full w-full max-w-md bg-bg border-l border-white/10 z-50 transform transition-transform duration-300 ease-out overflow-y-auto ${
-          open ? "translate-x-0" : "translate-x-full"
+        className={`fixed inset-y-0 right-0 w-full max-w-md bg-bg border-l border-white/10 z-[60] transform transition-[transform,visibility] duration-300 ease-out overflow-y-auto overscroll-contain ${
+          open ? "translate-x-0 visible" : "translate-x-full invisible"
         }`}
         data-testid="skill-detail-drawer"
       >
         {/* Header */}
-        <div className="sticky top-0 bg-bg/90 backdrop-blur-md border-b border-white/5 px-6 py-4 flex items-center justify-between z-10">
-          <h2 className="font-display text-lg font-light text-text truncate">
-            {loading ? "Loading..." : skill?.title ?? "Skill Detail"}
+        <div className="sticky top-0 bg-bg/95 backdrop-blur-md border-b border-white/5 pl-6 pr-3 py-2 flex items-center justify-between gap-3 z-10">
+          <h2 className="font-display text-xl font-light text-text min-w-0 break-words py-2">
+            {loading ? "Loading..." : skill?.title ?? "Skill details"}
           </h2>
           <button
             ref={closeButtonRef}
+            type="button"
             onClick={onClose}
-            className="text-text/40 hover:text-text/70 transition-colors p-1"
+            className="touch-target flex-shrink-0 inline-flex items-center justify-center rounded-lg text-text/60 hover:text-text transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
             aria-label="Close skill detail drawer"
             data-testid="drawer-close"
           >
@@ -216,6 +253,7 @@ export default function SkillDetailDrawer({
               strokeWidth="2"
               strokeLinecap="round"
               strokeLinejoin="round"
+              aria-hidden="true"
             >
               <path d="M18 6 6 18" />
               <path d="m6 6 12 12" />
@@ -226,51 +264,101 @@ export default function SkillDetailDrawer({
         {/* Body */}
         <div className="p-6 space-y-6">
           {loading && (
-            <div className="animate-pulse space-y-4" data-testid="drawer-loading">
+            <div
+              className="animate-pulse space-y-4"
+              data-testid="drawer-loading"
+              role="status"
+            >
+              <span className="sr-only">Loading practice</span>
               <div className="h-4 bg-white/10 rounded w-3/4" />
               <div className="h-4 bg-white/10 rounded w-1/2" />
               <div className="h-20 bg-white/10 rounded" />
             </div>
           )}
 
-          {error && (
-            <div className="text-red-400 font-body text-sm" data-testid="drawer-error">
-              Failed to load skill: {error}
+          {error && !loading && (
+            <div className="space-y-3" data-testid="drawer-error" role="alert">
+              <p className="font-body text-sm text-text/80">
+                This practice could not be loaded.
+              </p>
+              <p className="font-body text-xs text-text/60 break-words">
+                {error}
+              </p>
+              <Button variant="ghost" size="sm" onClick={refetch}>
+                Try again
+              </Button>
             </div>
           )}
 
-          {skill && !loading && (
+          {skill && (
             <>
               {/* Meta badges */}
               <div className="flex flex-wrap gap-2">
-                <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-body bg-white/5 text-text/60 border border-white/10">
-                  {skill.modality.replace(/_/g, " ")}
+                <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-body bg-white/5 text-text/70 border border-white/10">
+                  {modalityLabel(skill.modality)}
                 </span>
-                <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-body bg-white/5 text-text/60 border border-white/10">
+                <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-body bg-white/5 text-text/70 border border-white/10">
                   {skill.duration_minutes} min
                 </span>
                 <EvidenceTag rating={skill.evidence_rating} />
               </div>
+              <p className="mt-2 text-sm text-text/70">
+                The evidence label is an editorial estimate for this practice.
+                You can skip any step or stop at any time.
+              </p>
 
               {/* Description */}
               <div>
-                <h3 className="font-body text-xs text-text/40 uppercase tracking-wider mb-2">
-                  Description
-                </h3>
+                <h3 className={`${SECTION_LABEL} mb-2`}>Description</h3>
                 <p className="font-body text-sm text-text/70 leading-relaxed">
                   {skill.description}
                 </p>
               </div>
 
+              {/* Cautions come before the steps, so they are read before
+                  anyone starts following along. */}
+              {skill.contraindications.length > 0 && (
+                <section
+                  aria-labelledby="skill-cautions-heading"
+                  data-testid="skill-cautions"
+                  className="rounded-xl border border-red-400/20 bg-red-400/[0.04] p-4"
+                >
+                  <h3
+                    id="skill-cautions-heading"
+                    className={`${SECTION_LABEL} mb-2`}
+                  >
+                    Check before you start
+                  </h3>
+                  <p className="font-body text-xs text-text/60 mb-2">
+                    Reasons to pause or seek advice before trying this practice
+                  </p>
+                  <ul className="space-y-1.5" aria-label="List of contraindications">
+                    {skill.contraindications.map((ci, idx) => (
+                      <li
+                        key={idx}
+                        className="flex items-start gap-2 font-body text-sm text-red-300/90"
+                      >
+                        <span
+                          className="mt-2 w-1.5 h-1.5 rounded-full bg-red-400/70 flex-shrink-0"
+                          aria-hidden="true"
+                        />
+                        {ci}
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+
               {/* Steps */}
               <div>
-                <h3 className="font-body text-xs text-text/40 uppercase tracking-wider mb-3">
-                  Steps
-                </h3>
+                <h3 className={`${SECTION_LABEL} mb-3`}>Steps</h3>
                 <ol className="space-y-3" aria-label="Practice steps">
                   {skill.steps.map((step, idx) => (
                     <li key={idx} className="flex gap-3">
-                      <span className="flex-shrink-0 w-6 h-6 rounded-full bg-accent/15 text-accent text-xs font-body flex items-center justify-center border border-accent/25 mt-0.5">
+                      <span
+                        className="flex-shrink-0 w-6 h-6 rounded-full bg-primary/10 text-primary text-xs font-body flex items-center justify-center border border-primary/25 mt-0.5"
+                        aria-hidden="true"
+                      >
                         {idx + 1}
                       </span>
                       <span className="font-body text-sm text-text/70 leading-relaxed">
@@ -280,26 +368,6 @@ export default function SkillDetailDrawer({
                   ))}
                 </ol>
               </div>
-
-              {/* Contraindications */}
-              {skill.contraindications.length > 0 && (
-                <div role="alert" aria-label="Contraindications warning">
-                  <h3 className="font-body text-xs text-text/40 uppercase tracking-wider mb-2">
-                    Contraindications
-                  </h3>
-                  <ul className="space-y-1.5" aria-label="List of contraindications">
-                    {skill.contraindications.map((ci, idx) => (
-                      <li
-                        key={idx}
-                        className="flex items-start gap-2 font-body text-sm text-red-400/80"
-                      >
-                        <span className="mt-1 w-1.5 h-1.5 rounded-full bg-red-400/60 flex-shrink-0" />
-                        {ci}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
 
               {/* Attribution */}
               <SkillAttribution skill={skill} />
@@ -320,6 +388,7 @@ export default function SkillDetailDrawer({
           )}
         </div>
       </div>
-    </>
+    </>,
+    document.body,
   );
 }

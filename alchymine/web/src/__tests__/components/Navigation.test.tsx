@@ -12,7 +12,9 @@ jest.mock("next/navigation", () => ({
 jest.mock("@/lib/api", () => ({
   loginUser: jest.fn(),
   registerUser: jest.fn(),
+  resetRefreshState: jest.fn(),
   getMe: jest.fn().mockRejectedValue(new Error("No token")),
+  getSession: jest.fn().mockResolvedValue(null),
   ApiError: class ApiError extends Error {
     status: number;
     constructor(status: number, message: string) {

@@ -1,7 +1,8 @@
 "use client";
 
-import { useState, useEffect, useCallback, useMemo, useRef } from "react";
-import { getProfile, getReport, ApiError } from "@/lib/api";
+import { useState, useEffect, useCallback, useRef } from "react";
+import { fetchReportStatus, type ReportStatus } from "@/lib/api";
+import { recentReport, resolveIntake } from "./memberIntake";
 
 /**
  * Async state for API calls — tracks loading, data, and error.
@@ -79,7 +80,12 @@ export function useApi<T>(
   const abortRetriesRef = useRef(0);
   const previousDepsRef = useRef<unknown[] | null>(null);
 
-  const refetch = useCallback(() => setTrigger((n) => n + 1), []);
+  const refetch = useCallback(() => {
+    // A person choosing Try again starts a new request. Automatic retries
+    // below increment the trigger directly and keep their original limit.
+    abortRetriesRef.current = 0;
+    setTrigger((n) => n + 1);
+  }, []);
 
   // Declared first so its cleanup runs before the fetch effect's, and a
   // real unmount is already recorded by the time the abort below fires.
@@ -100,6 +106,11 @@ export function useApi<T>(
     }
 
     if (!fetcher) {
+      // No replacement controller arrives when a request is disabled
+      // (for example when the member signs out). Retire the previous one.
+      currentControllerRef.current = null;
+      setData(null);
+      setError(null);
       setLoading(false);
       return;
     }
@@ -114,8 +125,7 @@ export function useApi<T>(
     };
 
     /** Nothing newer has started, and there is still someone to show it to. */
-    const isStranded = () =>
-      mountedRef.current && currentControllerRef.current === controller;
+    const isStranded = () => mountedRef.current && currentControllerRef.current === controller;
 
     /**
      * Handle an attempt that ended on an aborted signal.
@@ -170,155 +180,73 @@ export function useApi<T>(
   return { data, loading, error, refetch };
 }
 
-/**
- * Reads intake data stored in sessionStorage by the discover flow.
- */
-export function getStoredIntake(): {
-  fullName?: string;
-  birthDate?: string;
-  birthTime?: string;
-  birthCity?: string;
-  intention?: string;
-  intentions?: string[];
-} | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const raw = sessionStorage.getItem("alchymine_intake");
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Reads the last generated report ID from sessionStorage.
- */
-export function getStoredReportId(): string | null {
-  if (typeof window === "undefined") return null;
-  return sessionStorage.getItem("alchymine_report_id");
-}
-
-export type StoredIntake = ReturnType<typeof getStoredIntake>;
-
-export interface IntakeState {
-  data: StoredIntake;
-  loading: boolean;
-}
-
-/**
- * Hook that polls for report status when a report ID is stored in sessionStorage.
- * Returns the current status so system pages can show a generating state.
- */
-export function useReportStatus(): {
-  status: "idle" | "pending" | "generating" | "complete" | "failed";
-  reportId: string | null;
-} {
-  const [status, setStatus] = useState<
-    "idle" | "pending" | "generating" | "complete" | "failed"
-  >("idle");
-  const [reportId, setReportId] = useState<string | null>(null);
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+/** Poll only status, never a private report body. Wait for each poll to
+ * finish and stop on sign-out, a terminal state or a failed request. */
+export function useReportStatus(userId: string | null | undefined) {
+  const [last, setLast] = useState<{
+    owner: string;
+    id: string;
+    status: ReportStatus["status"];
+  } | null>(null);
 
   useEffect(() => {
-    const id = getStoredReportId();
-    if (!id) {
-      setStatus("idle");
-      return;
-    }
-    setReportId(id);
-
-    let cancelled = false;
-
-    async function check() {
+    setLast(null);
+    const id = recentReport(userId);
+    if (!id || !userId) return;
+    const controller = new AbortController();
+    let next: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
       try {
-        const report = await getReport(id!);
-        if (cancelled) return;
+        const report = await fetchReportStatus(id, controller.signal);
+        if (controller.signal.aborted || report.id !== id) return;
+        setLast({ owner: userId, id, status: report.status });
         if (report.status === "pending" || report.status === "generating") {
-          setStatus(report.status as "pending" | "generating");
-        } else if (report.status === "complete") {
-          setStatus("complete");
-          if (pollRef.current) clearInterval(pollRef.current);
-        } else if (report.status === "failed") {
-          setStatus("failed");
-          if (pollRef.current) clearInterval(pollRef.current);
+          next = setTimeout(poll, 3000);
         }
-      } catch (err) {
-        if (cancelled) return;
-        // 202 means still processing
-        if (err instanceof ApiError && err.status === 202) {
-          setStatus("generating");
-          return;
-        }
-        // Other errors — treat as idle (no report or auth issue)
-        setStatus("idle");
-        if (pollRef.current) clearInterval(pollRef.current);
+      } catch {
+        if (!controller.signal.aborted) setLast(null);
       }
-    }
-
-    check();
-    pollRef.current = setInterval(check, 3000);
-
-    return () => {
-      cancelled = true;
-      if (pollRef.current) clearInterval(pollRef.current);
     };
-  }, []);
+    void poll();
+    return () => {
+      controller.abort();
+      clearTimeout(next);
+    };
+  }, [userId]);
 
-  return { status, reportId };
+  return userId && userId === last?.owner
+    ? { status: last.status, reportId: last.id }
+    : { status: "idle" as const, reportId: null };
 }
 
-/**
- * Hook that returns intake data with cross-device sync.
- *
- * Tries sessionStorage first (fast, same-tab), then falls back to the
- * server profile (persisted across devices). This enables a user to
- * complete intake on one device and see results on another.
- *
- * When data is loaded from the server, it is cached to sessionStorage
- * so subsequent renders in the same tab don't flash empty state.
- */
-export function useIntake(userId: string | null | undefined): IntakeState {
-  const sessionIntake = useMemo(() => getStoredIntake(), []);
-  const [intake, setIntake] = useState(sessionIntake);
-  const needsServer = !sessionIntake?.fullName || !sessionIntake?.birthDate;
-  const [loading, setLoading] = useState(needsServer && !!userId);
-
-  useEffect(() => {
-    if (intake?.fullName && intake?.birthDate) {
-      setLoading(false);
-      return;
-    }
-    if (!userId) {
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    getProfile(userId)
-      .then((profile) => {
-        if (profile.intake) {
-          const fromProfile = {
-            fullName: profile.intake.full_name,
-            birthDate: profile.intake.birth_date,
-            birthTime: profile.intake.birth_time ?? undefined,
-            birthCity: profile.intake.birth_city ?? undefined,
-            intentions: profile.intake.intentions,
-            intention: profile.intake.intention,
+/** Read the current member's profile without caching names, dates, answers
+ * or financial details in a tab. Suppress a stale result on the render that
+ * first observes a different account, before effect cleanup runs. */
+export function useIntake(userId: string | null | undefined) {
+  const { data, loading, error, refetch } = useApi(
+    userId
+      ? async () => {
+          const intake = await resolveIntake(userId);
+          return {
+            owner: userId,
+            intake: intake && {
+              fullName: intake.full_name,
+              birthDate: intake.birth_date,
+              birthTime: intake.birth_time ?? undefined,
+              birthCity: intake.birth_city ?? undefined,
+              birthTimezone: intake.birth_timezone ?? undefined,
+              intentions: intake.intentions,
+              intention: intake.intention,
+            },
           };
-          setIntake(fromProfile);
-          // Cache to sessionStorage so subsequent renders don't flash
-          try {
-            sessionStorage.setItem(
-              "alchymine_intake",
-              JSON.stringify(fromProfile),
-            );
-          } catch {
-            /* storage quota or SSR — ignore */
-          }
         }
-      })
-      .catch(() => {})
-      .finally(() => setLoading(false));
-  }, [userId, intake?.fullName, intake?.birthDate]);
-
-  return { data: intake, loading };
+      : null,
+    [userId],
+  );
+  return {
+    data: userId && userId === data?.owner ? data.intake : null,
+    loading: !!userId && (loading || (!error && userId !== data?.owner)),
+    error,
+    refetch,
+  };
 }

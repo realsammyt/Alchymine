@@ -1,6 +1,8 @@
 "use client";
 
 import dynamic from "next/dynamic";
+import { usePathname } from "next/navigation";
+import { isPublicPage } from "@/lib/pageLayout";
 import type { ReactNode } from "react";
 
 /**
@@ -16,5 +18,7 @@ const PageTransition = dynamic(
 );
 
 export default function Template({ children }: { children: ReactNode }) {
+  const pathname = usePathname();
+  if (isPublicPage(pathname)) return <>{children}</>;
   return <PageTransition>{children}</PageTransition>;
 }

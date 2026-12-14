@@ -2,21 +2,21 @@
 
 import React, { useState, useEffect, useCallback } from "react";
 import { useParams, useRouter } from "next/navigation";
+import Link from "next/link";
 import { useAuth } from "@/lib/AuthContext";
 import UpsellNotice from "@/components/shared/UpsellNotice";
-import { PlanGateError, readPlanGate } from "@/lib/planGate";
+import { PlanGateError } from "@/lib/planGate";
 import Markdown from "react-markdown";
 import {
   getReport,
-  reassessProfile,
+  downloadReportPdf,
   ApiError,
   ReportResponse,
   IdentityLayer,
 } from "@/lib/api";
-import { CREATIVE_DNA_SUPPLEMENT_QUESTIONS } from "@/lib/questions";
 import Card from "@/components/shared/Card";
 import Button from "@/components/shared/Button";
-import SupplementModal from "@/components/shared/SupplementModal";
+import CreativeReassessment from "@/components/report/CreativeReassessment";
 import ReportHero from "@/components/report/ReportHero";
 import {
   MotionReveal,
@@ -107,6 +107,16 @@ function SystemSummaryCard({
   );
 }
 
+// Fixed copy for the PDF states. "pending" is not a fault: the PDF renders
+// a little after the report itself, so it is a polite status with a retry.
+const PDF_MESSAGES = {
+  pending:
+    "Your PDF is still being prepared. It can take a few minutes after your report is ready.",
+  failed: "The download did not go through. Please try again.",
+  offline: "Could not reach the server. Please check your connection.",
+} as const;
+type PdfIssue = keyof typeof PDF_MESSAGES;
+
 // ─── Main Page ───────────────────────────────────────────────────────
 
 export default function ReportPage() {
@@ -117,41 +127,22 @@ export default function ReportPage() {
   const [report, setReport] = useState<ReportResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // Bumped by "Try again" to reload this same report.
+  const [loadCount, setLoadCount] = useState(0);
 
-  // Supplement modal state
   const { user } = useAuth();
-  const [showCreativeDNA, setShowCreativeDNA] = useState(false);
-  const [supplementLoading, setSupplementLoading] = useState(false);
-
-  // Download state lives on the page rather than in an alert(): a plan
-  // refusal is a sales moment and needs somewhere to click, and a modal
-  // alert is unreadable to a screen reader in the flow of the page.
   const [pdfUpsell, setPdfUpsell] = useState<PlanGateError | null>(null);
-  const [pdfError, setPdfError] = useState<string | null>(null);
+  const [pdfIssue, setPdfIssue] = useState<PdfIssue | null>(null);
+  const [pdfBusy, setPdfBusy] = useState(false);
 
   const handleDownloadPdf = useCallback(async () => {
+    // The current notice stays up during a retry so its button keeps its
+    // place; the result replaces it.
     setPdfUpsell(null);
-    setPdfError(null);
+    setPdfBusy(true);
     try {
-      const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "";
-      const token = localStorage.getItem("access_token");
-      const response = await fetch(`${apiUrl}/api/v1/reports/${reportId}/pdf`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
-      if (!response.ok) {
-        const gate = await readPlanGate(response);
-        if (gate) {
-          setPdfUpsell(gate);
-          return;
-        }
-        setPdfError(
-          response.status === 404
-            ? "The PDF is not ready yet. Please try again shortly."
-            : "The download did not go through. Please try again.",
-        );
-        return;
-      }
-      const blob = await response.blob();
+      const blob = await downloadReportPdf(reportId);
+      setPdfIssue(null);
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -160,56 +151,48 @@ export default function ReportPage() {
       a.click();
       URL.revokeObjectURL(url);
       a.remove();
-    } catch {
-      setPdfError("Could not reach the server. Please check your connection.");
+    } catch (err) {
+      if (err instanceof PlanGateError) {
+        setPdfIssue(null);
+        setPdfUpsell(err);
+      } else if (err instanceof ApiError && err.status === 404) {
+        setPdfIssue("pending");
+      } else if (err instanceof ApiError && err.status > 0) {
+        setPdfIssue("failed");
+      } else {
+        setPdfIssue("offline");
+      }
+    } finally {
+      setPdfBusy(false);
     }
   }, [reportId]);
 
-  const handleReassess = useCallback(
-    async (system: string, responses: Record<string, number | string>) => {
-      if (!user?.id) return;
-      setSupplementLoading(true);
-      try {
-        await reassessProfile(user.id, system, responses, true);
-        // Refresh report data
-        const data = await getReport(reportId);
-        setReport(data);
-        setShowCreativeDNA(false);
-      } catch (err) {
-        alert(
-          err instanceof ApiError
-            ? err.message
-            : "Failed to update profile. Please try again.",
-        );
-      } finally {
-        setSupplementLoading(false);
-      }
-    },
-    [user?.id, reportId],
-  );
-
   useEffect(() => {
-    async function fetchReport() {
-      try {
-        const data = await getReport(reportId);
+    // Abort on cleanup so a late response never lands on a newer view.
+    const controller = new AbortController();
+    setLoading(true);
+    setError(null);
+    getReport(reportId, controller.signal)
+      .then((data) => {
+        if (controller.signal.aborted) return;
         setReport(data);
-      } catch (err) {
-        if (err instanceof ApiError) {
-          if (err.status === 202) {
-            router.replace(`/discover/generating/${reportId}`);
-            return;
-          }
-          setError(err.message);
-        } else {
-          setError("Failed to load report");
-        }
-      } finally {
         setLoading(false);
-      }
-    }
-
-    fetchReport();
-  }, [reportId, router]);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        if (err instanceof ApiError && err.status === 202) {
+          router.replace(`/discover/generating/${reportId}`);
+          return;
+        }
+        setError(
+          err instanceof ApiError && [401, 403, 404].includes(err.status)
+            ? "We couldn't find this report on your account."
+            : "We couldn't load your report just now. Please check your connection and try again.",
+        );
+        setLoading(false);
+      });
+    return () => controller.abort();
+  }, [reportId, router, loadCount]);
 
   if (loading) {
     return (
@@ -248,10 +231,45 @@ export default function ReportPage() {
           <h2 className="font-display text-xl font-light text-text mb-2">
             Could not load report
           </h2>
-          <p className="text-text/40 font-body text-sm mb-6">{error}</p>
-          <Button onClick={() => router.push("/discover/intake")}>
-            Start Over
-          </Button>
+          <p role="alert" className="text-text/40 font-body text-sm mb-6">
+            {error}
+          </p>
+          <div className="flex flex-col sm:flex-row items-center justify-center gap-4">
+            <Button onClick={() => setLoadCount((n) => n + 1)}>Try again</Button>
+            <Link
+              href="/dashboard"
+              className="inline-flex min-h-[44px] items-center text-primary-light underline underline-offset-4"
+            >
+              Back to dashboard
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (report?.status === "failed") {
+    // The stored error is never shown: older rows can hold raw exception text.
+    return (
+      <div className="flex-1 flex items-center justify-center px-4 sm:px-6">
+        <div className="text-center max-w-md">
+          <h2 className="font-display text-xl font-light text-text mb-2">
+            This report could not be finished
+          </h2>
+          <p className="text-text/40 font-body text-sm mb-6">
+            You can start a new one whenever you&apos;re ready.
+          </p>
+          <div className="flex flex-col sm:flex-row items-center justify-center gap-4">
+            <Button onClick={() => router.push("/discover/intake")}>
+              Start a new report
+            </Button>
+            <Link
+              href="/dashboard"
+              className="inline-flex min-h-[44px] items-center text-primary-light underline underline-offset-4"
+            >
+              Back to dashboard
+            </Link>
+          </div>
         </div>
       </div>
     );
@@ -810,12 +828,7 @@ export default function ReportPage() {
                                 </div>
                               </div>
                             )}
-                          <button
-                            onClick={() => setShowCreativeDNA(true)}
-                            className="mt-3 w-full py-2 px-3 rounded-lg border border-secondary/20 text-secondary-light text-xs font-body hover:bg-secondary/[0.06] transition-colors"
-                          >
-                            Deepen Your Creative DNA
-                          </button>
+                          {user?.id && <CreativeReassessment key={user.id} userId={user.id} />}
                         </>
                       ) : (
                         <p className="text-sm font-body text-text/30">
@@ -1079,29 +1092,46 @@ export default function ReportPage() {
                 Report Generated
               </h2>
               <p className="text-text/40 font-body text-sm mb-2 max-w-md mx-auto">
-                Your report has been created but the identity layer has not been
-                populated yet.
-              </p>
-              <p className="text-text/25 font-body text-xs">
-                Some sections may still be generating.
+                Your report is saved, but its profile details aren&apos;t
+                available to show here right now.
               </p>
             </div>
           </MotionReveal>
         )}
 
-        {/* Download states. Yellow status for a plan refusal, red alert
-            for an actual failure. */}
+        <section className="my-8 rounded-2xl border border-primary/30 p-6">
+          <h2 className="font-display text-2xl mb-2">What would you like to try?</h2>
+          <p className="text-text/75">Pick one idea from your report that fits your life. You can turn it into a small experiment and see what happens.</p>
+          <Link href="/purpose" className="inline-flex min-h-[44px] items-center text-primary-light underline underline-offset-4">Open my purpose path</Link>
+        </section>
+
+        {/* Download states. Yellow status for a plan refusal, a polite
+            status while the PDF is still rendering, red alert for an
+            actual failure. */}
         {pdfUpsell && (
           <div className="mt-8 mx-auto max-w-md">
             <UpsellNotice error={pdfUpsell} />
           </div>
         )}
-        {pdfError && (
+        {pdfIssue && (
           <div
-            role="alert"
-            className="mt-8 mx-auto max-w-md rounded-lg border border-red-700/30 bg-red-900/20 px-4 py-3 text-sm font-body text-red-200"
+            role={pdfIssue === "pending" ? "status" : "alert"}
+            className={`mt-8 mx-auto max-w-md rounded-lg border px-4 py-3 text-sm font-body ${
+              pdfIssue === "pending"
+                ? "border-primary/20 bg-primary/[0.06] text-text/70"
+                : "border-red-700/30 bg-red-900/20 text-red-200"
+            }`}
           >
-            {pdfError}
+            <p>{PDF_MESSAGES[pdfIssue]}</p>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="mt-3"
+              onClick={handleDownloadPdf}
+              loading={pdfBusy}
+            >
+              Try the download again
+            </Button>
           </div>
         )}
 
@@ -1111,6 +1141,7 @@ export default function ReportPage() {
             <Button
               variant="ghost"
               onClick={handleDownloadPdf}
+              loading={pdfBusy}
             >
               <svg
                 className="w-4 h-4"
@@ -1133,17 +1164,6 @@ export default function ReportPage() {
         </MotionReveal>
       </div>
 
-      {/* ── Supplement Modals ──────────────────────────────────────────── */}
-      {showCreativeDNA && (
-        <SupplementModal
-          title="Deepen Your Creative DNA"
-          description="Answer these questions to refine your Creative DNA profile with direct measurements instead of personality proxies."
-          questions={CREATIVE_DNA_SUPPLEMENT_QUESTIONS}
-          loading={supplementLoading}
-          onSubmit={(responses) => handleReassess("creative", responses)}
-          onClose={() => setShowCreativeDNA(false)}
-        />
-      )}
     </div>
   );
 }

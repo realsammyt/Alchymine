@@ -3,10 +3,10 @@ import localFont from "next/font/local";
 import "./globals.css";
 import Navigation from "@/components/shared/Navigation";
 import ContentWrapper from "@/components/shared/ContentWrapper";
-import FeedbackButton from "@/components/shared/FeedbackButton";
+import SiteExtras from "@/components/shared/SiteExtras";
 import { Providers } from "./providers";
 import { ChatProvider } from "@/contexts/ChatContext";
-import ChatBubble from "@/components/chat/ChatBubble";
+import { siteOrigin } from "@/lib/publicSite";
 
 const cormorant = localFont({
   src: [
@@ -32,26 +32,16 @@ export const viewport: Viewport = {
 };
 
 export const metadata: Metadata = {
-  title: "Alchymine — Personal Transformation Operating System",
+  title: "Alchymine",
+  metadataBase: new URL(siteOrigin),
+  robots: { index: false, follow: false },
   description:
-    "Discover who you truly are through five integrated systems: Intelligence, Healing, Wealth, Creative, and Perspective. Open-source, AI-powered personal transformation.",
-  keywords: [
-    "personal transformation",
-    "numerology",
-    "astrology",
-    "personality assessment",
-    "self-discovery",
-    "archetype",
-    "big five",
-  ],
+    "Build a personal experiment around what matters to you. Take one step this week and learn from what happens.",
   manifest: "/manifest.json",
   appleWebApp: {
     capable: true,
     statusBarStyle: "black-translucent",
     title: "Alchymine",
-  },
-  other: {
-    "mobile-web-app-capable": "yes",
   },
 };
 
@@ -63,7 +53,6 @@ export default function RootLayout({
   return (
     <html lang="en" className={`${cormorant.variable} ${outfit.variable}`}>
       <head>
-        {/* PWA: Apple touch icon (placeholder — replace with real asset) */}
         <link rel="apple-touch-icon" href="/icon-192.png" />
         {/* Preconnect to API origin for faster first requests */}
         {process.env.NEXT_PUBLIC_API_URL && (
@@ -85,15 +74,9 @@ export default function RootLayout({
             </a>
             <Navigation />
             <ContentWrapper>{children}</ContentWrapper>
-            <FeedbackButton />
-            <ChatBubble />
+            <SiteExtras />
           </ChatProvider>
         </Providers>
-        <script
-          data-goatcounter="https://alchymine.goatcounter.com/count"
-          async
-          src="//gc.zgo.at/count.js"
-        />
       </body>
     </html>
   );

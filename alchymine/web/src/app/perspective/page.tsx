@@ -140,7 +140,7 @@ export default function PerspectivePage() {
   const userId = user?.id ?? null;
   const { data: intake } = useIntake(userId);
   const hasIntake = !!(intake?.intentions?.length || intake?.intention);
-  const { status: reportStatus } = useReportStatus();
+  const { status: reportStatus } = useReportStatus(user?.id);
 
   useEffect(() => {
     setMounted(true);

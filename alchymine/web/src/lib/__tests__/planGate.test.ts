@@ -66,6 +66,12 @@ describe("isPlanGateCode", () => {
 });
 
 describe("planGateFromDetail", () => {
+  it.each(["https://other.example/", "//other.example", "javascript:void(0)"])(
+    "always keeps account and plan links on our pricing page (%s)", upgrade_url => {
+      expect(planGateFromDetail({ ...UPGRADE_BODY.detail, upgrade_url })?.upgradeUrl).toBe("/pricing");
+    }
+  );
+
   it("reads an entitlement refusal", () => {
     const error = planGateFromDetail(UPGRADE_BODY.detail);
 

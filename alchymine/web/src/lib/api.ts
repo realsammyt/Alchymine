@@ -2,7 +2,9 @@
  * Alchymine API client — typed fetch wrappers for the FastAPI backend.
  */
 
+import { clearLegacyAuthTokens } from "@/lib/authStorage";
 import { readPlanGate } from "@/lib/planGate";
+import type { PurposeSnapshot, PurposeSummary, PurposePath } from "@/lib/purpose";
 
 const BASE = (process.env.NEXT_PUBLIC_API_URL ?? "") + "/api/v1";
 
@@ -294,6 +296,13 @@ class ApiError extends Error {
   }
 }
 
+// Pydantic's structured issue list can contain the original input, including
+// private text. Only user-facing string details belong in an Error message.
+function responseMessage(body: unknown, fallback: string): string {
+  if (typeof body !== "object" || !body || !("detail" in body)) return fallback;
+  return typeof body.detail === "string" && body.detail.trim() ? body.detail : fallback;
+}
+
 // Maximum time to wait for any single API request before giving up.  Without
 // this, a hung connection (e.g. an unreachable or unresponsive API origin on a
 // deployed site) never settles, so callers that gate UI on the promise — the
@@ -301,6 +310,41 @@ class ApiError extends Error {
 // forever with no error and no recovery.  Aborting turns an indefinite hang
 // into a recoverable ApiError the UI can surface.
 const REQUEST_TIMEOUT_MS = 20000;
+
+function createAbortError(): Error {
+  if (typeof DOMException !== "undefined") {
+    return new DOMException("Aborted", "AbortError");
+  }
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+function awaitWithAbort<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal | null,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(createAbortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
 
 /**
  * `fetch` with a hard timeout.  Aborts the request after
@@ -312,15 +356,17 @@ async function fetchWithTimeout(
   input: RequestInfo | URL,
   init?: RequestInit,
 ): Promise<Response> {
+  const callerSignal = init?.signal ?? undefined;
+  if (callerSignal?.aborted) {
+    throw createAbortError();
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  const callerSignal = init?.signal ?? undefined;
+  const onCallerAbort = () => controller.abort();
   if (callerSignal) {
-    if (callerSignal.aborted) controller.abort();
-    else
-      callerSignal.addEventListener("abort", () => controller.abort(), {
-        once: true,
-      });
+    callerSignal.addEventListener("abort", onCallerAbort, {
+      once: true,
+    });
   }
   try {
     return await fetch(input, { ...init, signal: controller.signal });
@@ -329,7 +375,7 @@ async function fetchWithTimeout(
     // latter untouched so callers can ignore it, but surface the former as a
     // friendly, recoverable error.
     if (
-      err instanceof DOMException &&
+      (err instanceof DOMException || err instanceof Error) &&
       err.name === "AbortError" &&
       !callerSignal?.aborted
     ) {
@@ -341,6 +387,7 @@ async function fetchWithTimeout(
     throw err;
   } finally {
     clearTimeout(timer);
+    callerSignal?.removeEventListener("abort", onCallerAbort);
   }
 }
 
@@ -373,77 +420,126 @@ export function friendlyAuthError(
   return err.message || "An unexpected error occurred";
 }
 
-// Provide the Authorization header as a migration fallback when a token is
-// still present in localStorage.  New sessions rely on httpOnly cookies sent
-// automatically via credentials: "include".
-function getLegacyAuthHeaders(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  const token = localStorage.getItem("access_token");
-  return token ? { Authorization: `Bearer ${token}` } : {};
+// Auth endpoints where a 401 is a real auth failure (e.g. wrong password) or
+// would recurse, never an expired session cookie to refresh.
+const NO_REFRESH_AUTH_PATHS = new Set([
+  "/auth/login",
+  "/auth/register",
+  "/auth/refresh",
+  "/auth/logout",
+  "/auth/forgot-password",
+  "/auth/reset-password",
+  "/auth/waitlist",
+]);
+
+function shouldAttemptRefresh(url: string, skipAuthRefresh: boolean): boolean {
+  if (skipAuthRefresh || typeof window === "undefined") return false;
+  const withoutQuery = url.split(/[?#]/, 1)[0];
+  if (withoutQuery.startsWith(BASE)) {
+    const suffix = withoutQuery.slice(BASE.length);
+    if (NO_REFRESH_AUTH_PATHS.has(suffix)) return false;
+  }
+  return true;
+}
+
+// Coalesce concurrent 401 refreshes onto one cookie-backed /auth/refresh call,
+// and isolate retries from explicit login/register/logout transitions.
+let inflightRefresh: Promise<boolean> | null = null;
+let refreshController: AbortController | null = null;
+let sessionEpoch = 0;
+
+export function resetRefreshState(): void {
+  sessionEpoch += 1;
+  refreshController?.abort();
+  refreshController = null;
+  inflightRefresh = null;
+}
+
+async function performRefresh(signal: AbortSignal): Promise<boolean> {
+  clearLegacyAuthTokens();
+  try {
+    const refreshRes = await fetchWithTimeout(`${BASE}/auth/refresh`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+      signal,
+    });
+    return refreshRes.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function refreshSession(signal?: AbortSignal | null): Promise<boolean> {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+  if (!inflightRefresh) {
+    refreshController = new AbortController();
+    const refreshPromise = performRefresh(refreshController.signal).finally(() => {
+      if (inflightRefresh === refreshPromise) {
+        inflightRefresh = null;
+        refreshController = null;
+      }
+    });
+    inflightRefresh = refreshPromise;
+  }
+  return awaitWithAbort(inflightRefresh, signal);
+}
+
+interface InternalRequestOptions {
+  allow202?: boolean;
+  skipAuthRefresh?: boolean;
 }
 
 async function request<T>(
   url: string,
   options?: RequestInit,
-  allow202 = false,
+  internal: boolean | InternalRequestOptions = false,
 ): Promise<T> {
-  const res = await fetchWithTimeout(url, {
+  const { allow202 = false, skipAuthRefresh = false } =
+    typeof internal === "boolean" ? { allow202: internal } : internal;
+
+  const requestEpoch = sessionEpoch;
+  const callerSignal = options?.signal ?? undefined;
+  const fetchInit: RequestInit = {
     ...options,
     credentials: "include",
+    cache: "no-store",
+    referrerPolicy: "no-referrer",
     headers: {
       "Content-Type": "application/json",
-      ...getLegacyAuthHeaders(),
       ...options?.headers,
     },
-  });
+  };
+
+  let res = await fetchWithTimeout(url, fetchInit);
+
+  // Attempt cookie session refresh on 401 for authenticated endpoints.
+  // httpOnly cookies are the sole browser session authority; never read or
+  // write localStorage tokens or override cookies with a legacy Bearer header.
+  if (res.status === 401 && requestEpoch === sessionEpoch && shouldAttemptRefresh(url, skipAuthRefresh)) {
+    if (callerSignal?.aborted) {
+      throw createAbortError();
+    }
+    const refreshed = await refreshSession(callerSignal);
+    if (callerSignal?.aborted) {
+      throw createAbortError();
+    }
+    if (refreshed && sessionEpoch === requestEpoch) {
+      res = await fetchWithTimeout(url, fetchInit);
+    }
+  }
 
   // 202 is used for "still generating" status — throw so callers can
   // handle polling.  Callers that expect 202 as a success (e.g. report
   // creation) pass allow202=true to receive the parsed body instead.
   if (res.status === 202 && !allow202) {
-    const body = await res.json();
-    throw new ApiError(202, body.detail || "Still processing");
-  }
-
-  // Attempt token refresh on 401.  The refresh request uses credentials: "include"
-  // so the httpOnly refresh_token cookie is sent automatically.  As a migration
-  // fallback we also pass the stored refresh token in the JSON body.
-  if (res.status === 401 && typeof window !== "undefined") {
-    const legacyRefreshToken = localStorage.getItem("refresh_token");
-    try {
-      const refreshRes = await fetchWithTimeout(`${BASE}/auth/refresh`, {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          refresh_token: legacyRefreshToken ?? undefined,
-        }),
-      });
-      if (refreshRes.ok) {
-        const tokens = await refreshRes.json();
-        // Persist to localStorage for the header-based fallback path so that
-        // the migration window works correctly; cookies are set by the server.
-        localStorage.setItem("access_token", tokens.access_token);
-        localStorage.setItem("refresh_token", tokens.refresh_token);
-        // Retry the original request
-        const retryRes = await fetchWithTimeout(url, {
-          ...options,
-          credentials: "include",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${tokens.access_token}`,
-            ...options?.headers,
-          },
-        });
-        if (retryRes.ok) return retryRes.json();
-      }
-      // Refresh failed — clear legacy localStorage tokens
-      localStorage.removeItem("access_token");
-      localStorage.removeItem("refresh_token");
-    } catch {
-      localStorage.removeItem("access_token");
-      localStorage.removeItem("refresh_token");
-    }
+    const body = await res
+      .json()
+      .catch(() => ({ detail: "Still processing" }));
+    throw new ApiError(202, responseMessage(body, "Still processing"));
   }
 
   if (!res.ok) {
@@ -455,9 +551,10 @@ async function request<T>(
     if (gate) throw gate;
 
     const body = await res.json().catch(() => ({ detail: "Unknown error" }));
-    throw new ApiError(res.status, body.detail || `HTTP ${res.status}`);
+    throw new ApiError(res.status, responseMessage(body, `HTTP ${res.status}`));
   }
 
+  if (res.status === 204) return undefined as T;
   return res.json();
 }
 
@@ -467,19 +564,99 @@ export async function createReport(
   intake: IntakePayload,
   modules: string[] = ["full"],
   tone: string = "balanced",
+  userId?: string,
 ): Promise<ReportStatus> {
   return request<ReportStatus>(
     `${BASE}/reports`,
     {
       method: "POST",
-      body: JSON.stringify({ intake, modules, tone }),
+      body: JSON.stringify({ intake, modules, tone, user_id: userId }),
     },
     true, // POST /reports returns 202 on success — don't throw
   );
 }
 
-export async function getReport(id: string): Promise<ReportResponse> {
-  return request<ReportResponse>(`${BASE}/reports/${id}`);
+// ─── Free assessment summary (#343) ─────────────────────────────────
+// Deterministic scoring of the Discover answers: no plan gate, no AI,
+// no report. The summary stores nothing; saving answers is a separate,
+// explicit call that names the account the page was opened for.
+
+export interface AssessmentSummary {
+  big_five: BigFiveScores;
+  attachment_style: string | null;
+  risk_tolerance: "conservative" | "moderate" | "aggressive" | null;
+  creative_strengths: string[];
+  perspective: { stage: string; name: string; description: string } | null;
+  next_step: "purpose" | "practice";
+}
+
+export async function getAssessmentSummary(
+  responses: Record<string, number>,
+): Promise<AssessmentSummary> {
+  return request<AssessmentSummary>(`${BASE}/assessment/summary`, {
+    method: "POST",
+    body: JSON.stringify({ responses }),
+  });
+}
+
+export async function saveAssessmentAnswers(
+  userId: string,
+  responses: Record<string, number>,
+): Promise<{ user_id: string; saved: number }> {
+  return request(`${BASE}/assessment/answers`, {
+    method: "PUT",
+    body: JSON.stringify({ user_id: userId, responses }),
+  });
+}
+
+export async function fetchReportStatus(id: string, signal?: AbortSignal): Promise<ReportStatus> {
+  return request<ReportStatus>(`${BASE}/reports/${encodeURIComponent(id)}/status`, {
+    signal,
+    cache: "no-store",
+  });
+}
+
+export async function getReport(
+  id: string,
+  signal?: AbortSignal,
+): Promise<ReportResponse> {
+  return request<ReportResponse>(
+    `${BASE}/reports/${encodeURIComponent(id)}`,
+    { signal },
+  );
+}
+
+/**
+ * Fetch a finished report's PDF. The PDF renders after the narrative, so a
+ * 404 on a complete report usually means "not ready yet": callers offer a
+ * retry. 402/429 plan refusals throw PlanGateError, like `request`.
+ */
+export async function downloadReportPdf(id: string): Promise<Blob> {
+  const url = `${BASE}/reports/${encodeURIComponent(id)}/pdf`;
+  const init: RequestInit = {
+    credentials: "include",
+    cache: "no-store",
+    referrerPolicy: "no-referrer",
+  };
+  // Same cookie refresh as `request`, which can't be reused here because
+  // it parses every success as JSON.
+  const requestEpoch = sessionEpoch;
+  let res = await fetchWithTimeout(url, init);
+  if (
+    res.status === 401 &&
+    requestEpoch === sessionEpoch &&
+    shouldAttemptRefresh(url, false) &&
+    (await refreshSession()) &&
+    requestEpoch === sessionEpoch
+  ) {
+    res = await fetchWithTimeout(url, init);
+  }
+  if (!res.ok) {
+    const gate = await readPlanGate(res);
+    if (gate) throw gate;
+    throw new ApiError(res.status, `HTTP ${res.status}`);
+  }
+  return res.blob();
 }
 
 export interface ReportListItem {
@@ -592,16 +769,21 @@ export interface HealingSkill {
 
 export async function listHealingSkills(
   modality?: string,
+  signal?: AbortSignal,
 ): Promise<HealingSkill[]> {
   const params = modality
     ? `?modality=${encodeURIComponent(modality)}`
     : "";
-  return request<HealingSkill[]>(`${BASE}/healing/skills${params}`);
+  return request<HealingSkill[]>(`${BASE}/healing/skills${params}`, { signal });
 }
 
-export async function getHealingSkill(name: string): Promise<HealingSkill> {
+export async function getHealingSkill(
+  name: string,
+  signal?: AbortSignal,
+): Promise<HealingSkill> {
   return request<HealingSkill>(
     `${BASE}/healing/skills/${encodeURIComponent(name)}`,
+    { signal },
   );
 }
 
@@ -867,49 +1049,94 @@ export async function registerUser(
   password: string,
   promoCode: string,
 ): Promise<TokenResponse> {
-  return request<TokenResponse>(`${BASE}/auth/register`, {
-    method: "POST",
-    body: JSON.stringify({ email, password, promo_code: promoCode }),
-  });
+  resetRefreshState();
+  clearLegacyAuthTokens();
+  const tokens = await request<TokenResponse>(
+    `${BASE}/auth/register`,
+    {
+      method: "POST",
+      body: JSON.stringify({ email, password, promo_code: promoCode }),
+    },
+    { skipAuthRefresh: true },
+  );
+  resetRefreshState();
+  return tokens;
 }
 
 export async function loginUser(
   email: string,
   password: string,
 ): Promise<TokenResponse> {
-  return request<TokenResponse>(`${BASE}/auth/login`, {
-    method: "POST",
-    body: JSON.stringify({ email, password }),
-  });
+  resetRefreshState();
+  clearLegacyAuthTokens();
+  const tokens = await request<TokenResponse>(
+    `${BASE}/auth/login`,
+    {
+      method: "POST",
+      body: JSON.stringify({ email, password }),
+    },
+    { skipAuthRefresh: true },
+  );
+  resetRefreshState();
+  return tokens;
 }
 
-export async function getMe(): Promise<AuthUser> {
-  return request<AuthUser>(`${BASE}/auth/me`);
+export async function getSession(
+  signal?: AbortSignal,
+): Promise<AuthUser | null> {
+  const user = await request<AuthUser | null | undefined>(
+    `${BASE}/auth/refresh/session`,
+    signal ? { signal } : undefined,
+  );
+  return user ?? null;
+}
+
+export async function getMe(signal?: AbortSignal): Promise<AuthUser> {
+  return request<AuthUser>(`${BASE}/auth/me`, signal ? { signal } : undefined);
 }
 
 export async function logoutUser(): Promise<{ message: string }> {
-  return request<{ message: string }>(`${BASE}/auth/logout`, {
-    method: "POST",
-  });
+  resetRefreshState();
+  clearLegacyAuthTokens();
+  try {
+    return await request<{ message: string }>(
+      `${BASE}/auth/logout`,
+      {
+        method: "POST",
+      },
+      { skipAuthRefresh: true },
+    );
+  } finally {
+    resetRefreshState();
+    clearLegacyAuthTokens();
+  }
 }
 
 export async function forgotPassword(
   email: string,
 ): Promise<{ message: string }> {
-  return request<{ message: string }>(`${BASE}/auth/forgot-password`, {
-    method: "POST",
-    body: JSON.stringify({ email }),
-  });
+  return request<{ message: string }>(
+    `${BASE}/auth/forgot-password`,
+    {
+      method: "POST",
+      body: JSON.stringify({ email }),
+    },
+    { skipAuthRefresh: true },
+  );
 }
 
 export async function resetPassword(
   token: string,
   newPassword: string,
 ): Promise<{ message: string }> {
-  return request<{ message: string }>(`${BASE}/auth/reset-password`, {
-    method: "POST",
-    body: JSON.stringify({ token, new_password: newPassword }),
-  });
+  return request<{ message: string }>(
+    `${BASE}/auth/reset-password`,
+    {
+      method: "POST",
+      body: JSON.stringify({ token, new_password: newPassword }),
+    },
+    { skipAuthRefresh: true },
+  );
 }
 
 // ─── Integration / Cross-System types ────────────────────────────
@@ -1063,6 +1290,7 @@ export async function getHealingSpiralRoute(opts?: {
 export async function getProfile(userId: string): Promise<ProfileResponse> {
   return request<ProfileResponse>(
     `${BASE}/profile/${encodeURIComponent(userId)}`,
+    { cache: "no-store" },
   );
 }
 
@@ -1278,18 +1506,41 @@ export async function adminToggleAdmin(
   });
 }
 
-export async function adminGetInviteCodes(opts?: {
+const MAX_INVITE_CODE_ID = 2_147_483_647;
+
+function assertPositiveInviteCodeId(codeId: number): number {
+  if (
+    !Number.isSafeInteger(codeId) ||
+    codeId < 1 ||
+    codeId > MAX_INVITE_CODE_ID
+  ) {
+    throw new Error("Code ID must be a positive integer.");
+  }
+  return codeId;
+}
+
+export interface AdminGetInviteCodesOptions {
   page?: number;
   perPage?: number;
   activeOnly?: boolean;
-}): Promise<PaginatedInviteCodes> {
+  codeId?: number;
+  signal?: AbortSignal;
+}
+
+export async function adminGetInviteCodes(
+  opts?: AdminGetInviteCodesOptions,
+): Promise<PaginatedInviteCodes> {
   const params = new URLSearchParams();
   if (opts?.page) params.set("page", String(opts.page));
   if (opts?.perPage) params.set("per_page", String(opts.perPage));
   if (opts?.activeOnly) params.set("active_only", "true");
+  if (opts?.codeId !== undefined) {
+    params.set("code_id", String(assertPositiveInviteCodeId(opts.codeId)));
+  }
   const query = params.toString();
   return request<PaginatedInviteCodes>(
     `${BASE}/admin/invite-codes${query ? `?${query}` : ""}`,
+    { signal: opts?.signal, cache: "no-store" },
   );
 }
 
@@ -1326,16 +1577,16 @@ export async function adminUpdateInviteCode(
     note?: string;
   },
 ): Promise<InviteCode> {
-  return request<InviteCode>(`${BASE}/admin/invite-codes/${codeId}`, {
+  const safeId = assertPositiveInviteCodeId(codeId);
+  return request<InviteCode>(`${BASE}/admin/invite-codes/${safeId}`, {
     method: "PATCH",
     body: JSON.stringify(data),
   });
 }
 
-export async function adminDeleteInviteCode(
-  codeId: number,
-): Promise<{ message: string }> {
-  return request<{ message: string }>(`${BASE}/admin/invite-codes/${codeId}`, {
+export async function adminDeleteInviteCode(codeId: number): Promise<void> {
+  const safeId = assertPositiveInviteCodeId(codeId);
+  await request<void>(`${BASE}/admin/invite-codes/${safeId}`, {
     method: "DELETE",
   });
 }
@@ -1364,9 +1615,35 @@ export async function adminGetUserAnalytics(
 
 // ─── Waitlist types ───────────────────────────────────────────────
 
+export type WaitlistInterest = "beta" | "blueprint" | "pro" | "founding";
+
+export interface GrowthWaitlist {
+  total: number;
+  pending: number;
+  pending_backlog?: number;
+  invited: number;
+  registered: number;
+  by_interest: Record<WaitlistInterest, number>;
+}
+
+export interface GrowthSummary {
+  days: number;
+  start_day: string;
+  end_day: string;
+  events: { day: string; channel: string; event: string; count: number }[];
+  waitlist: GrowthWaitlist;
+  registrations: number;
+  saved_paths: number;
+}
+
+export function getGrowthSummary(days: 7 | 30 | 90, signal?: AbortSignal): Promise<GrowthSummary> {
+  return request(`${BASE}/admin/growth?days=${days}`, { signal, cache: "no-store" });
+}
+
 export interface WaitlistEntry {
   id: number;
   email: string;
+  interest: WaitlistInterest;
   status: "pending" | "invited" | "registered";
   invite_code_id: number | null;
   notes: string | null;
@@ -1380,31 +1657,41 @@ export interface PaginatedWaitlist {
   per_page: number;
 }
 
+export interface WaitlistLookupResponse {
+  entries: WaitlistEntry[];
+}
+
 export interface WaitlistInviteResult {
+  entry_id: number;
   email: string;
-  success: boolean;
-  code?: string;
-  error?: string;
+  invite_code: string;
+  email_sent: boolean;
 }
 
 export interface WaitlistInviteResponse {
   results: WaitlistInviteResult[];
+  total_invited: number;
+  total_emails_sent: number;
+  total_skipped: number;
 }
 
 // ─── Waitlist API functions ───────────────────────────────────────
 
 export async function joinWaitlist(
   email: string,
+  interest: WaitlistInterest = "beta",
 ): Promise<{ message: string; already_registered: boolean }> {
   const res = await fetchWithTimeout(`${BASE}/auth/waitlist`, {
     method: "POST",
-    credentials: "include",
+    credentials: "omit",
+    referrerPolicy: "no-referrer",
+    cache: "no-store",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email }),
+    body: JSON.stringify({ email, interest }),
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({ detail: "Unknown error" }));
-    throw new ApiError(res.status, body.detail || `HTTP ${res.status}`);
+    throw new ApiError(res.status, responseMessage(body, `HTTP ${res.status}`));
   }
   return res.json();
 }
@@ -1413,6 +1700,7 @@ export async function adminGetWaitlist(opts?: {
   page?: number;
   perPage?: number;
   status?: string;
+  signal?: AbortSignal;
 }): Promise<PaginatedWaitlist> {
   const params = new URLSearchParams();
   if (opts?.page) params.set("page", String(opts.page));
@@ -1421,7 +1709,20 @@ export async function adminGetWaitlist(opts?: {
   const query = params.toString();
   return request<PaginatedWaitlist>(
     `${BASE}/admin/waitlist${query ? `?${query}` : ""}`,
+    { signal: opts?.signal, cache: "no-store" },
   );
+}
+
+export async function adminLookupWaitlistByEmail(
+  email: string,
+  signal?: AbortSignal,
+): Promise<WaitlistLookupResponse> {
+  return request<WaitlistLookupResponse>(`${BASE}/admin/waitlist/lookup`, {
+    method: "POST",
+    body: JSON.stringify({ email }),
+    signal,
+    cache: "no-store",
+  });
 }
 
 export async function adminInviteWaitlistEntries(data: {
@@ -1475,16 +1776,17 @@ export async function submitFeedback(
 ): Promise<{ id: number; message: string }> {
   const res = await fetchWithTimeout(`${BASE}/feedback`, {
     method: "POST",
-    credentials: "include",
+    credentials: "omit",
+    cache: "no-store",
+    referrerPolicy: "no-referrer",
     headers: {
       "Content-Type": "application/json",
-      ...getLegacyAuthHeaders(),
     },
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({ detail: "Unknown error" }));
-    throw new ApiError(res.status, body.detail || `HTTP ${res.status}`);
+    throw new ApiError(res.status, responseMessage(body, `HTTP ${res.status}`));
   }
   return res.json();
 }
@@ -1641,6 +1943,21 @@ export interface PracticeLogEntry {
   created_at: string | null;
   reflection: string | null;
   self_check_response: string | null;
+  /** Null when the completion has no integration entry yet. */
+  integration?: PracticeLogIntegration | null;
+}
+
+/** Which parts of a completion's integration entry hold an answer. Never the text. */
+export interface PracticeLogIntegration {
+  capacity_answered: boolean;
+  note_answered: boolean;
+  /**
+   * Whether each prompt's own save has landed. Null means nobody can say
+   * (an entry from before the markers, or a save that named no `source`),
+   * and should be read as unanswered.
+   */
+  self_check_saved: boolean | null;
+  reading_saved: boolean | null;
 }
 
 export interface PracticeLogListResponse {
@@ -1684,6 +2001,8 @@ export interface IntegrationCreate {
   reflection_entry_id?: string | null;
   capacity_delta?: number | null;
   note?: string | null;
+  /** Which prompt on the completed card this save came from. */
+  source?: "self_check" | "reading";
 }
 
 /** Today's protocol. `today` is the caller's local day, and is required. */
@@ -1905,4 +2224,125 @@ export async function getJourneyTimeseries(
   );
 }
 
+// Purpose text never travels in URLs, including when removing a path.
+export function getPurpose(signal?: AbortSignal): Promise<PurposeSnapshot> {
+  return request(`${BASE}/purpose`, { cache: "no-store", signal });
+}
+
+export function getPurposeSummary(signal?: AbortSignal): Promise<PurposeSummary> {
+  return request(`${BASE}/purpose/summary`, { cache: "no-store", signal });
+}
+
+export function savePurpose(
+  userId: string,
+  revision: string | null,
+  path: PurposePath,
+): Promise<PurposeSnapshot> {
+  return request(`${BASE}/purpose`, {
+    method: "PUT",
+    body: JSON.stringify({ user_id: userId, revision, path }),
+  });
+}
+
+export function deletePurpose(userId: string, revision: string): Promise<PurposeSnapshot> {
+  return request(`${BASE}/purpose`, {
+    method: "DELETE",
+    body: JSON.stringify({ user_id: userId, revision }),
+  });
+}
+
 export { ApiError };
+
+// ─── Admin usage (#246) ─────────────────────────────────────────────
+
+/** Money is in micro-dollars (1,000,000 = $1) unless a field says cents. */
+export interface AdminUsageSurfaceRow {
+  surface: string;
+  calls: number;
+  cost_micros: number;
+  cost_cents: number;
+}
+
+export interface AdminUsageModelRow {
+  model: string;
+  calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_input_tokens: number;
+  cache_creation_input_tokens: number;
+  cost_micros: number;
+}
+
+export interface AdminUsageTopUser {
+  user_id: string;
+  email: string | null;
+  plan: string;
+  calls: number;
+  cost_micros: number;
+  cost_cents: number;
+  allowance_cents: number;
+  pct_of_allowance: number;
+}
+
+export interface AdminUsage {
+  as_of: string;
+  recent_costs?: {
+    start_day: string;
+    end_day: string;
+    days_with_records: number;
+    active_accounts: number;
+    records: number;
+    estimated_records: number;
+    unattributed_micros: number;
+    median_micros: number | null;
+    p95_micros: number | null;
+  };
+  today: {
+    period_key: string;
+    spend_micros: number;
+    spend_cents: number;
+    ceiling_micros: number;
+    /** Negative once the day has gone past its ceiling. */
+    remaining_micros: number;
+    llm_calls: number;
+    llm_call_ceiling: number;
+    record_count: number;
+    estimated_record_count: number;
+  };
+  month: {
+    month_key: string;
+    spend_micros: number;
+    spend_cents: number;
+    budget_micros: number;
+    remaining_micros: number;
+    pct_of_budget: number;
+  };
+  by_surface: { today: AdminUsageSurfaceRow[]; month: AdminUsageSurfaceRow[] };
+  by_model: { today: AdminUsageModelRow[]; month: AdminUsageModelRow[] };
+  top_users: AdminUsageTopUser[];
+}
+
+export function adminGetUsage(top = 20, signal?: AbortSignal): Promise<AdminUsage> {
+  return request(`${BASE}/admin/usage?top=${top}`, { signal, cache: "no-store" });
+}
+
+export interface CheckoutSandboxStatus {
+  enabled: boolean;
+  last_verified_at: string | null;
+}
+
+export function getCheckoutSandbox(signal: AbortSignal): Promise<CheckoutSandboxStatus> {
+  return request(`${BASE}/admin/checkout-sandbox`, { signal });
+}
+
+export async function openCheckoutSandbox(attempt: string, signal: AbortSignal) {
+  const { url } = await request<{ url: string }>(`${BASE}/admin/checkout-sandbox`, {
+    signal, method: "POST", body: JSON.stringify({ attempt }),
+  });
+  const target = new URL(url);
+  if (target.origin !== "https://checkout.stripe.com" || target.username || target.password ||
+      !target.pathname.startsWith("/c/pay/cs_test_")) {
+    throw new Error("Could not verify the test checkout link.");
+  }
+  return target.href;
+}

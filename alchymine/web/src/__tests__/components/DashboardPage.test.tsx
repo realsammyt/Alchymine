@@ -62,7 +62,6 @@ jest.mock("@/lib/useApi", () => ({
     loading: false,
     error: new Error("No data"),
   }),
-  getStoredIntake: jest.fn().mockReturnValue(null),
   useIntake: jest.fn().mockReturnValue({ data: null, loading: false }),
 }));
 
@@ -74,13 +73,14 @@ describe("DashboardPage", () => {
 
   it("displays no-intake message when intake is missing", () => {
     render(<DashboardPage />);
-    expect(screen.getByText("Welcome to Alchymine")).toBeInTheDocument();
+    expect(screen.getByText(/get a free summary after 20 questions/i)).toBeInTheDocument();
   });
 
-  it("has a call-to-action to start the journey", () => {
+  it("keeps the purpose path available alongside the optional assessment", () => {
     render(<DashboardPage />);
-    const link = screen.getByText("Start Your Journey");
-    expect(link).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Take the assessment" })).toHaveAttribute("href", "/discover/assessment");
+    expect(screen.getByRole("link", { name: "Build a profile" })).toHaveAttribute("href", "/discover/intake");
+    expect(screen.getByRole("link", { name: "Open purpose path" })).toHaveAttribute("href", "/purpose");
   });
 
   it("has a link to the intake page", () => {
@@ -109,7 +109,20 @@ describe("DashboardPage practice nudge placement", () => {
   beforeEach(() => {
     jest
       .mocked(useIntake)
-      .mockReturnValue({ data: { fullName: "Test User" }, loading: false });
+      .mockReturnValue({
+        data: {
+          fullName: "Test User",
+          birthDate: "1990-01-01",
+          birthTime: undefined,
+          birthCity: undefined,
+          birthTimezone: undefined,
+          intentions: ["career"],
+          intention: "career",
+        },
+        loading: false,
+        error: null,
+        refetch: jest.fn(),
+      });
   });
 
   it("mounts the practice nudge once intake is done", () => {
@@ -126,6 +139,14 @@ describe("DashboardPage practice nudge placement", () => {
     expect(
       nudge.compareDocumentPosition(tabs) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
+  });
+
+  it("gives returning members a direct way to reopen their assessment", () => {
+    render(<DashboardPage />);
+    expect(screen.getByRole("link", { name: /reopen your free assessment/i })).toHaveAttribute(
+      "href",
+      "/discover/assessment",
+    );
   });
 
   it("keeps the page heading first", () => {

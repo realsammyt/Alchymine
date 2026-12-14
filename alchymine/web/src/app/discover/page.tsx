@@ -7,7 +7,7 @@ import ProtectedRoute from "@/components/shared/ProtectedRoute";
 export default function DiscoverPage() {
   return (
     <ProtectedRoute>
-      <main className="grain-overlay min-h-screen">
+      <main id="main-content" className="grain-overlay min-h-screen">
         <div className="bg-atmosphere min-h-screen">
           <MotionReveal>
             <SpiralHub />

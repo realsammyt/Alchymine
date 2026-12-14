@@ -6,12 +6,12 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { useAuth } from "@/lib/AuthContext";
 import { NavIcon } from "@/components/shared/Icons";
+import { isStandalonePage } from "@/lib/pageLayout";
 
 interface NavItem {
   name: string;
   href: string;
   icon: string;
-  label: string;
 }
 
 const NAV_ITEMS: NavItem[] = [
@@ -19,85 +19,76 @@ const NAV_ITEMS: NavItem[] = [
     name: "Dashboard",
     href: "/dashboard",
     icon: "home",
-    label: "Dashboard overview",
+  },
+  {
+    name: "Purpose",
+    href: "/purpose",
+    icon: "compass",
   },
   {
     name: "Discover",
     href: "/discover",
     icon: "spiral",
-    label: "Intake and assessment flow",
   },
   {
     name: "Profile",
     href: "/profile",
     icon: "user",
-    label: "Your unified profile",
   },
   {
     name: "Intelligence",
     href: "/intelligence",
     icon: "brain",
-    label: "Personalized Intelligence system",
   },
   {
     name: "Healing",
     href: "/healing",
     icon: "leaf",
-    label: "Ethical Healing system",
   },
   {
     name: "Wealth",
     href: "/wealth",
     icon: "chart",
-    label: "Generational Wealth system",
   },
   {
     name: "Creative",
     href: "/creative",
     icon: "palette",
-    label: "Creative Development system",
   },
   {
     name: "Studio",
     href: "/creative-studio",
     icon: "sparkle",
-    label: "Creative Studio — AI image generation",
   },
   {
     name: "Perspective",
     href: "/perspective",
     icon: "telescope",
-    label: "Perspective Enhancement system",
   },
   {
     name: "Practice",
     href: "/practice",
     icon: "leaf",
-    label: "Today's practice protocol",
   },
   {
     name: "Journey",
     href: "/journey",
     icon: "spiral",
-    label: "Visual transformation timeline",
   },
   {
     name: "Brand",
     href: "/brand",
     icon: "palette",
-    label: "Personal brand identity",
   },
   {
     name: "Journal",
     href: "/journal",
     icon: "book",
-    label: "Reflection journal",
   },
   {
     name: "About",
     href: "/about",
     icon: "info",
-    label: "About Alchymine",
   },
 ];
 
@@ -106,16 +97,21 @@ export default function Navigation() {
   const router = useRouter();
   const { user, isLoading, logout } = useAuth();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
 
-  // Hide navigation on public pages (landing, auth)
-  const publicPages = [
-    "/",
-    "/login",
-    "/signup",
-    "/forgot-password",
-    "/reset-password",
-  ];
-  if (publicPages.includes(pathname)) {
+  async function signOut() {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await logout();
+      setMobileMenuOpen(false);
+      router.replace("/login");
+    } finally {
+      setSigningOut(false);
+    }
+  }
+
+  if (isStandalonePage(pathname)) {
     return null;
   }
 
@@ -147,14 +143,13 @@ export default function Navigation() {
         </div>
 
         {/* Nav Items */}
-        <ul className="flex-1 px-3 py-4 space-y-1" role="list">
+        <ul className="flex-1 min-h-0 overflow-y-auto px-3 py-4 space-y-1" role="list">
           {NAV_ITEMS.map((item) => {
             const active = isActive(item.href);
             return (
               <li key={item.name}>
                 <Link
                   href={item.href}
-                  aria-label={item.label}
                   aria-current={active ? "page" : undefined}
                   className={`group relative flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-body transition-all duration-300 ease-out ${
                     active
@@ -212,13 +207,11 @@ export default function Navigation() {
         <div className="p-4 border-t border-white/5">
           {user ? (
             <div className="space-y-2">
-              <p className="text-xs text-text/40 truncate">{user.email}</p>
+              <p className="text-sm text-text/70 truncate">{user.email}</p>
               <button
-                onClick={() => {
-                  logout();
-                  router.push("/login");
-                }}
-                className="flex items-center gap-2 text-xs text-text/30 hover:text-text/50 transition-colors"
+                onClick={signOut}
+                disabled={signingOut}
+                className="flex items-center gap-2 text-sm min-h-[44px] text-text/80 hover:text-text transition-colors"
               >
                 <svg
                   className="w-4 h-4"
@@ -317,17 +310,21 @@ export default function Navigation() {
         {mobileMenuOpen && (
           <nav
             id="mobile-nav-menu"
-            className="px-4 pb-4 animate-fade-in"
+            className="max-h-[calc(100dvh-8rem)] overflow-y-auto px-4 pb-4 animate-fade-in"
             aria-label="Main navigation"
           >
             <ul className="space-y-1" role="list">
+              {user && (
+                <li className="border-b border-white/15 pb-1">
+                  <button type="button" className="px-3 min-h-[44px] text-primary-light underline" disabled={signingOut} onClick={signOut}>Sign Out</button>
+                </li>
+              )}
               {NAV_ITEMS.map((item) => {
                 const active = isActive(item.href);
                 return (
                   <li key={item.name}>
                     <Link
                       href={item.href}
-                      aria-label={item.label}
                       aria-current={active ? "page" : undefined}
                       onClick={() => setMobileMenuOpen(false)}
                       className={`flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
@@ -378,20 +375,19 @@ export default function Navigation() {
 
       {/* Mobile Bottom Navigation */}
       <nav
-        className="lg:hidden fixed bottom-0 left-0 right-0 backdrop-blur-xl bg-surface/80 border-t border-white/5 z-50"
+        className="lg:hidden fixed bottom-0 left-0 right-0 pb-[env(safe-area-inset-bottom)] backdrop-blur-xl bg-surface/80 border-t border-white/5 z-50"
         aria-label="Quick navigation"
       >
         <ul className="flex items-center justify-around px-2 py-2" role="list">
-          {NAV_ITEMS.slice(0, 6).map((item) => {
+          {NAV_ITEMS.filter((item) => ["/dashboard", "/purpose", "/discover", "/practice", "/journey"].includes(item.href)).map((item) => {
             const active = isActive(item.href);
             return (
               <li key={item.name}>
                 <Link
                   href={item.href}
-                  aria-label={item.label}
                   aria-current={active ? "page" : undefined}
-                  className={`touch-target-sm flex flex-col items-center justify-center gap-0.5 px-2 py-1.5 rounded-lg text-[10px] font-medium transition-colors ${
-                    active ? "text-primary" : "text-text/40 hover:text-text/60"
+                  className={`touch-target-sm flex flex-col items-center justify-center gap-0.5 px-1 py-1.5 rounded-lg text-[11px] font-medium transition-colors ${
+                    active ? "text-primary" : "text-text/70 hover:text-text"
                   }`}
                 >
                   <NavIcon
@@ -399,18 +395,7 @@ export default function Navigation() {
                     className={`w-5 h-5 ${active ? "text-primary" : ""}`}
                   />
                   <span className="truncate max-w-[48px]">
-                    {(
-                      {
-                        Dashboard: "Home",
-                        Discover: "Discover",
-                        Profile: "Profile",
-                        Intelligence: "Mind",
-                        Healing: "Heal",
-                        Wealth: "Wealth",
-                        Creative: "Create",
-                        Perspective: "View",
-                      } as Record<string, string>
-                    )[item.name] ?? item.name}
+                    {item.href === "/dashboard" ? "Home" : item.name}
                   </span>
                 </Link>
               </li>

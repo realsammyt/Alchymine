@@ -1,122 +1,75 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import LandingPage from "@/app/page";
+import { joinWaitlist } from "@/lib/api";
+import { GUEST_PATH_KEY } from "@/lib/purposeStorage";
 
-// Mock next/link
-jest.mock("next/link", () => {
-  return function MockLink({
-    children,
-    href,
-    ...props
-  }: {
-    children: React.ReactNode;
-    href: string;
-    [key: string]: unknown;
-  }) {
-    return (
-      <a href={href} {...props}>
-        {children}
-      </a>
-    );
-  };
+const mockReplace = jest.fn();
+let mockMember = false;
+jest.mock("next/navigation", () => ({
+  useRouter: () => ({ replace: mockReplace }),
+}));
+jest.mock("@/lib/AuthContext", () => ({
+  useAuth: () => ({ user: mockMember ? { id: "test" } : null, isLoading: false }),
+}));
+jest.mock("@/lib/api", () => ({ joinWaitlist: jest.fn() }));
+
+beforeEach(() => {
+  mockMember = false;
+  localStorage.clear();
+  jest.clearAllMocks();
 });
 
-// Mock next/navigation
-jest.mock("next/navigation", () => ({
-  useRouter: jest.fn().mockReturnValue({ push: jest.fn(), replace: jest.fn() }),
-  usePathname: jest.fn().mockReturnValue("/"),
-}));
+it("offers a free path before sign-up and keeps beta access and sign-in available", () => {
+  render(<LandingPage />);
+  expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Find a direction that feels like yours.");
+  expect(screen.getByRole("link", { name: "Explore my purpose" })).toHaveAttribute("href", "/purpose");
+  expect(screen.getByText(/No account or assessment needed/)).toBeVisible();
+  expect(screen.getByRole("link", { name: "Sign in" })).toHaveAttribute("href", "/login");
+  expect(screen.getByRole("link", { name: "Create account" })).toHaveAttribute("href", "/signup");
+});
 
-// Mock useAuth to return no user (guest viewing landing page)
-jest.mock("@/lib/AuthContext", () => ({
-  useAuth: jest.fn().mockReturnValue({
-    user: null,
-    isLoading: false,
-    login: jest.fn(),
-    register: jest.fn(),
-    logout: jest.fn(),
-  }),
-  AuthProvider: ({ children }: { children: React.ReactNode }) => (
-    <>{children}</>
-  ),
-}));
+it("shows what a plan means in different situations", () => {
+  render(<LandingPage />);
+  expect(screen.getByText(/saved me a seat/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("radio", { name: "Changing work" }));
+  expect(screen.getByText(/explore teaching/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("radio", { name: "Making time to create" }));
+  expect(screen.getByText(/draw just its outline/)).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Try it with my own example" })).toHaveAttribute("href", "/purpose");
+});
 
-describe("LandingPage", () => {
-  it("renders without crashing", () => {
-    render(<LandingPage />);
-    const h1 = screen.getByRole("heading", { level: 1 });
-    expect(h1).toHaveTextContent(/Discover Who You/);
-    expect(h1).toHaveTextContent(/Truly Are/);
-  });
+it("distinguishes five supporting systems and the privacy promise", () => {
+  render(<LandingPage />);
+  for (const label of ["Personalized Intelligence", "Ethical Healing", "Generational Wealth", "Creative Development", "Perspective Enhancement"]) {
+    expect(screen.getByText(label).closest("details")).toBeTruthy();
+  }
+  expect(screen.getByText(/First, do no harm/i)).toBeInTheDocument();
+  expect(screen.getByText(/don’t send your purpose notes to AI/i)).toBeInTheDocument();
+});
 
-  it("displays the hero tagline", () => {
-    render(<LandingPage />);
-    expect(
-      screen.getByText("Through Five Integrated Systems"),
-    ).toBeInTheDocument();
-  });
+it("offers to reopen a device path without displaying it", () => {
+  localStorage.setItem(GUEST_PATH_KEY, "a private idea");
+  render(<LandingPage />);
+  expect(screen.getByRole("link", { name: "Return to my path" })).toHaveAttribute("href", "/purpose");
+  expect(document.body.textContent).not.toContain("a private idea");
+});
 
-  it("renders all five systems", () => {
-    render(<LandingPage />);
-    expect(screen.getByText("Personalized Intelligence")).toBeInTheDocument();
-    expect(screen.getByText("Ethical Healing")).toBeInTheDocument();
-    expect(screen.getByText("Generational Wealth")).toBeInTheDocument();
-    expect(screen.getByText("Creative Development")).toBeInTheDocument();
-    expect(screen.getByText("Perspective Enhancement")).toBeInTheDocument();
-  });
+it("passes returning members to their dashboard", () => {
+  mockMember = true;
+  render(<LandingPage />);
+  expect(mockReplace).toHaveBeenCalledWith("/dashboard");
+});
 
-  it("has sign in and get started links in header", () => {
-    render(<LandingPage />);
-    const signInLinks = screen.getAllByText("Sign In");
-    expect(signInLinks.length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText("Get Started")).toBeInTheDocument();
-  });
-
-  it("has links to signup and login", () => {
-    render(<LandingPage />);
-    const links = screen.getAllByRole("link");
-    const hrefs = links.map((link) => link.getAttribute("href"));
-    expect(hrefs).toContain("/signup");
-    expect(hrefs).toContain("/login");
-  });
-
-  it("renders the How It Works section", () => {
-    render(<LandingPage />);
-    expect(screen.getAllByText("How It Works").length).toBeGreaterThanOrEqual(
-      1,
-    );
-    expect(screen.getByText("Tell Us About You")).toBeInTheDocument();
-    expect(screen.getByText("Get Your Profile")).toBeInTheDocument();
-    expect(screen.getByText("Transform")).toBeInTheDocument();
-  });
-
-  it("renders the ethics section", () => {
-    render(<LandingPage />);
-    expect(
-      screen.getAllByText("First, Do No Harm").length,
-    ).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByText("Open Source").length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText("Math-Only Finance")).toBeInTheDocument();
-    expect(screen.getByText("Local-First Data")).toBeInTheDocument();
-    expect(screen.getByText("No Dark Patterns")).toBeInTheDocument();
-  });
-
-  it("renders the CTA section with invitation and waitlist cards", () => {
-    render(<LandingPage />);
-    expect(screen.getByText("Have an Invitation?")).toBeInTheDocument();
-    expect(screen.getByText("Join the Waitlist")).toBeInTheDocument();
-  });
-
-  it("renders the footer with license info", () => {
-    render(<LandingPage />);
-    expect(
-      screen.getByText("CC-BY-NC-SA 4.0 — The Alchymine Project"),
-    ).toBeInTheDocument();
-  });
-
-  it("has Begin Your Journey CTA linking to signup", () => {
-    render(<LandingPage />);
-    expect(screen.getByText("Begin Your Journey")).toBeInTheDocument();
-    const link = screen.getByText("Begin Your Journey").closest("a");
-    expect(link).toHaveAttribute("href", "/signup");
-  });
+it("keeps the email available to retry, then confirms a successful request", async () => {
+  jest.mocked(joinWaitlist).mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce({ message: "ok", already_registered: false });
+  render(<LandingPage />);
+  const field = screen.getByLabelText(/email address for waitlist/i);
+  fireEvent.change(field, { target: { value: "person@example.com" } });
+  fireEvent.click(screen.getByRole("button", { name: "Join" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(/try again/i);
+  expect(field).toHaveValue("person@example.com");
+  fireEvent.click(screen.getByRole("button", { name: "Join" }));
+  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/on the list/));
+  expect(joinWaitlist).toHaveBeenLastCalledWith("person@example.com", "beta");
 });

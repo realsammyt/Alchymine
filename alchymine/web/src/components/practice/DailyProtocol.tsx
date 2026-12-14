@@ -90,6 +90,30 @@ function loggedState(status: string): PracticeCardState | null {
 }
 
 /**
+ * Settle the prompts a completion has already answered, so a reload does
+ * not ask them again and invite a second copy of the same note (#325).
+ *
+ * Each prompt is settled by its own saved marker and never by the note:
+ * either prompt can write the note, so a note says nothing about which one
+ * was answered. A stored capacity also settles the reading, because it is
+ * the reading's answer whoever sent it. A null marker (an entry from before
+ * the markers, or a save from a client that did not name its prompt)
+ * leaves that prompt on offer, which is how every card behaved before.
+ *
+ * Settled means the same confirmation a save in this session leaves, and
+ * `useFocusOnEnter` ignores the first render, so focus does not move.
+ */
+function answeredPrompts(entry: PracticeLogEntry): Partial<CardStatus> {
+  const record = entry.integration;
+  if (!record) return {};
+  return {
+    selfCheckSaved: record.self_check_saved === true,
+    integration:
+      record.reading_saved === true || record.capacity_answered ? "saved" : "idle",
+  };
+}
+
+/**
  * Put the day's log onto the cards, filling only the ones still idle.
  *
  * This is what makes a reload keep today's work: completion lives in
@@ -155,7 +179,7 @@ function hydrateCards(
   const filled: Record<string, CardStatus> = {};
   const claim = (key: string, entry: PracticeLogEntry, state: PracticeCardState) => {
     taken.add(key);
-    filled[key] = { ...FRESH, state, logId: entry.id };
+    filled[key] = { ...FRESH, state, logId: entry.id, ...answeredPrompts(entry) };
   };
 
   const unslotted: { entry: PracticeLogEntry; state: PracticeCardState }[] = [];
@@ -347,7 +371,11 @@ export default function DailyProtocol({
       patch(key, { selfCheckSaving: true, selfCheckError: null });
       return enqueue(key, async () => {
         try {
-          await onIntegrate({ practice_log_id: logId, note: response });
+          await onIntegrate({
+            practice_log_id: logId,
+            note: response,
+            source: "self_check",
+          });
           // Confirmed rather than unmounted. A control that vanishes on
           // success takes the user's focus with it and says nothing.
           patch(key, { selfCheckSaving: false, selfCheckSaved: true });
@@ -375,6 +403,7 @@ export default function DailyProtocol({
             practice_log_id: logId,
             capacity_delta: input.capacityDelta,
             note: input.note || null,
+            source: "reading",
           });
           patch(key, { integration: "saved" });
         } catch (err) {

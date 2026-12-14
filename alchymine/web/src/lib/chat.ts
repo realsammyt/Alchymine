@@ -175,20 +175,12 @@ function resolveFrame(name: string | null, dataLines: string[]): FrameOutcome {
 }
 
 /**
- * Resolve any legacy localStorage token for the migration path.  New
- * sessions rely on the ``httpOnly access_token`` cookie sent via
- * ``credentials: "include"`` but we match ``lib/api.ts`` exactly so
- * the chat endpoint works for both flows.
- */
-function getLegacyAuthHeaders(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  const token = window.localStorage.getItem("access_token");
-  return token ? { Authorization: `Bearer ${token}` } : {};
-}
-
-/**
  * Stream a chat reply from the backend, yielding content chunks as
  * they arrive.
+ *
+ * Authentication uses the browser's ``httpOnly`` session cookie via
+ * ``credentials: "include"``; no ``Authorization`` header is read from
+ * ``localStorage``.
  *
  * Throws ``ChatError`` (with HTTP status when available) on non-OK
  * responses or on ``event: error`` frames emitted by the server, and
@@ -216,7 +208,6 @@ export async function* streamChat(
     headers: {
       "Content-Type": "application/json",
       Accept: "text/event-stream",
-      ...getLegacyAuthHeaders(),
     },
     body: JSON.stringify(request),
     signal,
@@ -346,7 +337,6 @@ export async function fetchChatHistory(
     credentials: "include",
     headers: {
       Accept: "application/json",
-      ...getLegacyAuthHeaders(),
     },
   });
 
