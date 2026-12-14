@@ -285,7 +285,8 @@ async def test_run_skill_valid():
     assert result["modality"] == "breathwork"
     assert isinstance(result["steps"], list)
     assert len(result["steps"]) > 0
-    assert result["evidence_rating"] == "B"
+    assert result["evidence_rating"] == "C"
+    assert any("skip either pause" in step for step in result["steps"])
     assert isinstance(result["contraindications"], list)
     assert result["duration_minutes"] == 6
     assert "description" in result

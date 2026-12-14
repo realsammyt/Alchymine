@@ -2,18 +2,16 @@ name: nature-shinrin-yoku-walk
 modality: nature_healing
 title: Shinrin-yoku Forest Bathing Walk
 description: >-
-  A slow, sensory-led walk in a forested or wooded area, drawn from the
-  Japanese practice of shinrin-yoku ("forest bathing"). RCTs show measurable
-  reductions in cortisol, blood pressure, and self-reported stress after a
-  single session of 1-2 hours in a wooded environment.
+  Inspired by the Japanese practice of shinrin-yoku, or forest bathing,
+  this is time to pay attention to a natural place. You can stay in one
+  spot or move slowly along a familiar accessible route.
 steps:
-  - Find a wooded park, forest, or tree-lined trail and put your phone on silent.
-  - Walk much more slowly than usual — about half your normal pace.
-  - For the first 5 minutes, simply notice 3 sights, 3 sounds, and 3 smells.
-  - Pause beside a tree and place a hand on the bark. Stay for 1 minute.
-  - Continue walking, letting attention rest on textures, light through leaves, and the sensation of air on the skin.
-  - Sit somewhere quiet for the final 5 minutes and breathe normally before returning.
-evidence_rating: A
+  - Choose a place where it feels safe to pause. A bench in a park, a garden or a window overlooking a tree can work.
+  - Start with one detail available to you, perhaps the pattern of light on the ground or a sound that comes and goes.
+  - Stay with that detail for a moment. What changes as you wait?
+  - Move on or stay where you are. Let a second detail catch your attention.
+  - Finish whenever you are ready. Pick one small thing you might look for next time.
+evidence_rating: C
 contraindications:
   - severe agoraphobia
   - anaphylactic environmental allergies (insect stings, pollen) without medication on hand

@@ -375,7 +375,8 @@ async def test_healing_run_skill_via_transport() -> None:
     assert skill["modality"] == "breathwork"
     assert isinstance(skill["steps"], list)
     assert len(skill["steps"]) > 0
-    assert skill["evidence_rating"] == "B"
+    assert skill["evidence_rating"] == "C"
+    assert "leave the pauses out" in skill["description"]
     assert isinstance(skill["contraindications"], list)
     assert skill["duration_minutes"] == 6
 

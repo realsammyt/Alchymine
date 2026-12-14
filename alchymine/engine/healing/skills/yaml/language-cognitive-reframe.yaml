@@ -2,19 +2,23 @@ name: language-cognitive-reframe
 modality: language_awareness
 title: Cognitive Reframe of an Automatic Thought
 description: >-
-  A short journaling practice from cognitive behavioural therapy that surfaces
-  habitual self-talk and rewrites it in language that is more accurate and less
-  catastrophising. The technique is well-supported by RCTs for mild-to-moderate
-  anxiety and low mood.
+  A short writing exercise based on cognitive restructuring, a core part of
+  cognitive behavioural therapy (CBT). You catch a thought that ran through
+  your head in a hard moment and check it against the facts. Aim for a
+  version that is accurate and fair. If the facts back the original thought,
+  it can stand as it is. If you are being treated unfairly or feel unsafe,
+  prioritise getting support.
 steps:
-  - Notice a recent moment when you felt strong unpleasant emotion.
-  - Write down the automatic thought that ran through your mind in that moment, word-for-word.
-  - Underline any absolutist words ("always", "never", "must", "everyone", "nothing").
-  - Ask three questions in writing — What is the evidence for this? What is the evidence against? What would I tell a friend with this thought?
-  - Rewrite the thought in language that is true, fair, and uses concrete specifics instead of absolutes.
-  - Read the new sentence aloud once and notice how the body responds.
-evidence_rating: A
+  - Pick a recent moment when you felt a strong unpleasant emotion. For a first try, choose something mild to moderate, not the hardest thing in your life.
+  - Write down the thought that ran through your mind in that moment, word for word as best you remember it.
+  - Underline absolute words such as "always", "never", "must", "everyone", or "nothing".
+  - Answer three questions in writing. What is the evidence for this thought? What is the evidence against it? What would I say to a friend who had it?
+  - Try writing a fairer version. Can you point to something specific that makes it true?
+  - Read the new sentence once, aloud or silently, and notice how your body responds.
+  - Ask what one small thing you could try in light of the fairer version, and write it down. If nothing fits yet, that is fine.
+  - If the thought keeps coming back hard, or the exercise leaves you feeling worse, stop and talk it over with someone you trust or a professional.
+evidence_rating: C
 contraindications:
-  - active speech therapy for trauma-related mutism
-  - acute trauma flashbacks (use grounding first)
+  - active speech therapy for trauma-related mutism (read the new sentence silently, or check with your therapist first)
+  - acute trauma flashbacks (skip this exercise and seek support)
 duration_minutes: 12

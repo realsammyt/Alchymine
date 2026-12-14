@@ -42,3 +42,14 @@ def test_seed_skills_have_meaningful_content() -> None:
         assert skill.duration_minutes > 0
         assert len(skill.steps) >= 3, f"{skill.name}: needs at least 3 steps"
         assert len(skill.description) >= 40, f"{skill.name}: description too short"
+
+
+def test_grounding_skill_sets_expectations_and_allows_sensory_alternatives() -> None:
+    reg = SkillRegistry()
+    reg.load_directory(get_default_yaml_dir())
+    skill = reg.get("somatic-grounding-5-4-3-2-1")
+    # See docs/operations/skill-review.md for the evidence behind this grade.
+    assert skill.evidence_rating == "C"
+    assert "limited" in skill.description
+    assert "stop" in skill.description
+    assert any("swap" in step for step in skill.steps)
