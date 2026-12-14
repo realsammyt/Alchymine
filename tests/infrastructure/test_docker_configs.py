@@ -10,6 +10,8 @@ Validates that all infrastructure configuration files:
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from pathlib import Path
 
 import pytest
@@ -33,6 +35,19 @@ def load_yaml(path: Path) -> dict:
         data = yaml.safe_load(f)
     assert isinstance(data, dict), f"YAML file did not parse as a mapping: {path}"
     return data
+
+
+def production_compose() -> dict:
+    class ComposeLoader(yaml.SafeLoader):
+        pass
+
+    # Distinguish an inherited empty port list from an explicit reset.
+    ComposeLoader.add_constructor("!reset", lambda loader, node: "reset")
+    loader = ComposeLoader((INFRA_DIR / "docker-compose.prod.yml").read_text())
+    try:
+        return loader.get_single_data()
+    finally:
+        loader.dispose()
 
 
 # ─── docker-compose.yml ──────────────────────────────────────────────────────
@@ -125,16 +140,67 @@ class TestDockerComposeYml:
         image = redis_svc.get("image", "")
         assert "redis:7" in image, f"Redis should use redis:7, got: {image}"
 
-    def test_worker_same_image_as_api(self) -> None:
-        """Worker service uses the same Dockerfile as the API."""
-        api_build = self.compose["services"]["api"].get("build", {})
-        worker_build = self.compose["services"]["worker"].get("build", {})
-        api_dockerfile = api_build.get("dockerfile", "")
-        worker_dockerfile = worker_build.get("dockerfile", "")
-        assert api_dockerfile == worker_dockerfile, (
-            f"Worker should use the same Dockerfile as API. "
-            f"API: {api_dockerfile}, Worker: {worker_dockerfile}"
-        )
+    def test_broker_cannot_evict_accepted_report_jobs(self) -> None:
+        prod = production_compose()
+        broker = self.compose["services"]["redis"]
+        assert "--maxmemory-policy noeviction" in broker["command"][-1]
+        assert "--requirepass" not in broker["command"][-1]
+        assert "REDISCLI_AUTH" in broker["healthcheck"]["test"][-1]
+        assert "command" not in prod["services"]["redis"]
+        assert prod["services"]["redis"]["environment"]["REDIS_MEMORY"] == "192mb"
+
+    def test_rollout_memory_and_legacy_pdf_service(self) -> None:
+        services = self.compose["services"]
+        assert services["pdf-service"]["profiles"] == ["legacy-pdf"]
+        for service in ("api", "worker"):
+            assert "PDF_SERVICE_TOKEN" not in str(services[service]["environment"])
+        assert "worker_processes 1;" in (INFRA_DIR / "nginx/nginx.conf").read_text()
+        assert "X-Alchymine-Route primary;" in (INFRA_DIR / "nginx/nginx.conf").read_text()
+
+    def test_edge_accepts_only_scoped_address_ranges_and_minimizes_access_logs(self) -> None:
+        config = (INFRA_DIR / "nginx/nginx.conf").read_text()
+        assert "real_ip_header CF-Connecting-IP;" in config
+        assert "real_ip_recursive off;" in config
+        peers = [
+            ipaddress.ip_network(raw) for raw in re.findall(r"set_real_ip_from\s+([^;]+);", config)
+        ]
+        assert {net.version for net in peers} == {4, 6}
+        assert all(net.is_global and net.prefixlen > 0 for net in peers)
+        assert len(peers) == len(set(peers))
+        assert "limit_req_zone $binary_remote_addr" in config
+        forwarded = re.findall(r"proxy_set_header\s+X-Forwarded-For\s+([^;]+);", config)
+        assert forwarded and set(forwarded) == {"$remote_addr"}
+        line = config.split("log_format main", 1)[1].split(";", 1)[0]
+        assert set(re.findall(r"\$\w+", line)) == {
+            "$time_local",
+            "$service",
+            "$request_method",
+            "$status",
+            "$body_bytes_sent",
+            "$request_time",
+        }
+
+    def test_worker_can_consume_and_render_report_jobs(self) -> None:
+        worker = self.compose["services"]["worker"]
+        assert worker["build"]["dockerfile"] == "infrastructure/docker/Dockerfile.worker"
+        assert "--queues=celery,reports" in worker["command"]
+        content = (INFRA_DIR / "docker/Dockerfile.worker").read_text()
+        assert "PLAYWRIGHT_BROWSERS_PATH=/opt/playwright" in content
+        assert "playwright install" in content
+        assert "USER alchymine" in content
+
+    def test_direct_ports_stay_on_this_host(self) -> None:
+        for service in ("api", "web"):
+            for port in self.compose["services"][service]["ports"]:
+                assert port.startswith("127.0.0.1:")
+
+    def test_production_secrets_and_public_ports_are_scoped(self) -> None:
+        prod = production_compose()
+        for service in ("api", "worker", "web", "db", "pdf-service", "redis"):
+            assert "env_file" not in prod["services"][service]
+        for service in ("web", "api"):
+            assert prod["services"][service]["ports"] == "reset"
+        assert "RESEND_API_KEY" not in str(self.compose["services"]["worker"]["environment"])
 
 
 # ─── docker-compose.dev.yml ──────────────────────────────────────────────────
@@ -171,6 +237,9 @@ class TestDockerComposeDevYml:
         api = self.compose["services"].get("api", {})
         ports = [str(p) for p in api.get("ports", [])]
         assert any("5678" in p for p in ports), "Dev API should expose debug port 5678"
+
+    def test_dev_worker_consumes_reports(self) -> None:
+        assert "--queues=celery,reports" in self.compose["services"]["worker"]["command"]
 
 
 # ─── Dockerfiles ──────────────────────────────────────────────────────────────
@@ -399,8 +468,65 @@ class TestReleaseWorkflow:
         release_jobs = [k for k in jobs if "release" in k.lower()]
         assert release_jobs, "Release should have a release update job"
 
+    # ─── Prepare Release Workflow ────────────────────────────────────────────────
 
-# ─── Prepare Release Workflow ────────────────────────────────────────────────
+    def test_stable_deploy_requires_the_release_rehearsal(self) -> None:
+        jobs = self.release["jobs"]
+        deploy = jobs["deploy"]
+        assert "smoke-test" in deploy["needs"]
+        assert deploy["if"] == "needs.validate.outputs.is_prerelease == 'false'"
+        smoke = "\n".join(step.get("run", "") for step in jobs["smoke-test"]["steps"])
+        assert "org.opencontainers.image.revision" in smoke
+        assert "tests/infrastructure/smoke_release.py" in smoke
+        for image in ("api", "worker", "web"):
+            assert f'--{image} "$IMAGE_PREFIX-{image}:$VERSION"' in smoke
+
+
+@pytest.mark.parametrize(("workflow", "job"), [("release", "deploy"), ("diagnose", "inspect")])
+def test_production_access_checks_the_ssh_server_identity(workflow: str, job: str) -> None:
+    config = load_yaml(GITHUB_DIR / "workflows" / f"{workflow}.yml")["jobs"][job]
+    assert config["environment"] == "production"
+    steps = config["steps"]
+    pin = "${{ secrets.DEPLOY_HOST_FINGERPRINT }}"
+    ssh = next(step for step in steps if step.get("uses", "").startswith("appleboy/ssh-action@"))
+    assert ssh["with"]["fingerprint"] == pin
+    assert any(
+        step.get("env", {}).get("HOST_FINGERPRINT") == pin
+        and "^SHA256:" in step["run"]
+        and "exit 1" in step["run"]
+        for step in steps[: steps.index(ssh)]
+    )
+
+
+def test_production_diagnostics_are_read_only_and_fixed() -> None:
+    config = load_yaml(GITHUB_DIR / "workflows" / "diagnose.yml")
+    inspect = config["jobs"]["inspect"]
+    assert config["permissions"] == {}
+    assert "github.event.repository.default_branch" in inspect["if"]
+    entry = next(step["with"] for step in inspect["steps"] if "with" in step)
+    script = entry["script"]
+    assert "nginx-health" in script and "api-tmp" in script
+    for forbidden in (
+        "${{",
+        ".env",
+        "docker logs",
+        "docker inspect",
+        "restart",
+        "recreate",
+        "prune",
+        "docker rm",
+        "sudo",
+        "compose up",
+    ):
+        assert forbidden not in script
+
+
+def test_ci_has_no_repository_write_access_or_automatic_failure_comments() -> None:
+    workflow = load_yaml(GITHUB_DIR / "workflows" / "ci.yml")
+    assert workflow["permissions"] == {"contents": "read"}
+    for job in workflow["jobs"].values():
+        assert "write" not in job.get("permissions", {}).values()
+        assert "gh pr comment" not in str(job)
 
 
 class TestPrepareReleaseWorkflow:

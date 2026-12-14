@@ -1,7 +1,7 @@
 # ============================================================================
 # Alchymine Worker — Multi-stage Dockerfile (Celery)
 # Stages: builder -> runtime
-# Shares the same build as Dockerfile.api with a different CMD
+# Renders private report PDFs inside the worker.
 # ============================================================================
 
 # ─── Stage 1: Builder ─────────────────────────────────────────────────────
@@ -49,23 +49,21 @@ LABEL description="Alchymine Worker - Celery background task processor"
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-# Install runtime-only dependencies + Playwright/Chromium system libraries
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    curl \
-    tini \
-    # Chromium dependencies for Playwright PDF rendering
-    libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
-    libxkbcommon0 libxcomposite1 libxdamage1 libxrandr2 libgbm1 \
-    libpango-1.0-0 libcairo2 libasound2 libxshmfence1 \
-    && rm -rf /var/lib/apt/lists/*     && rm -rf /usr/local/lib/python3.11/ensurepip/_bundled
+RUN apt-get update && \
+    apt-get upgrade -y --no-install-recommends && \
+    apt-get install -y --no-install-recommends ca-certificates libatomic1 tini && \
+    rm -rf /var/lib/apt/lists/* /usr/local/lib/python3.11/ensurepip/_bundled && \
+    pip install --no-cache-dir --upgrade pip setuptools wheel
 
 # Copy virtual environment from builder
 COPY --from=builder /opt/venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
-# Install Chromium browser for PDF generation
-RUN playwright install chromium
+# Install the shell used by chromium.launch(headless=True) in a shared,
+# root-owned directory. The runtime user cannot read /root/.cache.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+RUN playwright install --with-deps --only-shell chromium && \
+    rm -rf /var/lib/apt/lists/*
 
 # Set up Swiss Ephemeris data directory
 RUN mkdir -p /usr/share/swisseph
@@ -82,7 +80,12 @@ COPY alchymine/ ./alchymine/
 COPY pyproject.toml README.md ./
 
 # Install the project package
-RUN pip install --no-cache-dir --no-deps -e .
+# Runtime never installs packages. Remove both pip installations and their
+# vendored dependencies once the last package has been installed.
+RUN pip install --no-cache-dir --no-deps -e . && \
+    python -m pip check && \
+    python -m pip uninstall --yes pip && \
+    /usr/local/bin/python -m pip uninstall --yes pip
 
 # Set ownership
 RUN chown -R alchymine:alchymine /app
@@ -98,4 +101,4 @@ HEALTHCHECK --interval=30s --timeout=15s --start-period=30s --retries=3 \
 ENTRYPOINT ["tini", "--"]
 
 # Default command: run the Celery worker
-CMD ["celery", "-A", "alchymine.workers.celery_app", "worker", "--loglevel=info", "--concurrency=4"]
+CMD ["celery", "-A", "alchymine.workers.celery_app", "worker", "--loglevel=info", "--concurrency=4", "--queues=celery,reports"]

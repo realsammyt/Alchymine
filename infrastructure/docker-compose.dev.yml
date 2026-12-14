@@ -1,5 +1,5 @@
 # Alchymine - Development Overrides
-# Usage: docker compose -f infrastructure/docker-compose.yml -f infrastructure/docker-compose.dev.yml up
+# Usage: docker compose --env-file .env -f infrastructure/docker-compose.yml -f infrastructure/docker-compose.dev.yml up
 
 services:
   # ─── API (FastAPI) — dev mode with hot reload ────────────────────────────
@@ -11,17 +11,17 @@ services:
       --port 8000
       --reload
       --reload-dir /app/alchymine
-      --log-level debug
+      --log-level info
     volumes:
       - ../alchymine:/app/alchymine:cached
       - ../tests:/app/tests:cached
       - ../pyproject.toml:/app/pyproject.toml:ro
     ports:
-      - "${API_PORT:-8000}:8000"
-      - "5678:5678" # debugpy remote debugging
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+      - "127.0.0.1:5678:5678" # debugpy remote debugging
     environment:
       - ENVIRONMENT=development
-      - LOG_LEVEL=DEBUG
+      - LOG_LEVEL=INFO
       - PYTHONDONTWRITEBYTECODE=1
     deploy:
       resources:
@@ -33,14 +33,15 @@ services:
     restart: "no"
     command: >
       celery -A alchymine.workers.celery_app worker
-      --loglevel=debug
+      --loglevel=info
       --concurrency=2
+      --queues=celery,reports
     volumes:
       - ../alchymine:/app/alchymine:cached
       - ../pyproject.toml:/app/pyproject.toml:ro
     environment:
       - ENVIRONMENT=development
-      - LOG_LEVEL=DEBUG
+      - LOG_LEVEL=INFO
       - PYTHONDONTWRITEBYTECODE=1
     deploy:
       resources:
@@ -60,19 +61,33 @@ services:
       - /app/node_modules
       - /app/.next
     ports:
-      - "${WEB_PORT:-3000}:3000"
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
     environment:
       - NODE_ENV=development
+      - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+      - NEXT_PUBLIC_SITE_URL=${NEXT_PUBLIC_SITE_URL:-http://localhost:3000}
+      - NEXT_TELEMETRY_DISABLED=1
       - WATCHPACK_POLLING=true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 15s
+      retries: 6
+      start_period: 60s
+    # Dev compiles on demand. Empty maps inherit the base runtime limits.
     deploy:
       resources:
-        limits: {}
-        reservations: {}
+        limits:
+          memory: 2g
+          cpus: "2.0"
+        reservations:
+          memory: 256m
+          cpus: "0.25"
 
   # ─── Database — expose port for local tools ────────────────────────────
   db:
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     deploy:
       resources:
         limits: {}
@@ -81,7 +96,7 @@ services:
   # ─── Redis — expose port for local tools ───────────────────────────────
   redis:
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     deploy:
       resources:
         limits: {}

@@ -4,9 +4,9 @@
 > what's next. Any agent starting fresh reads this first, then updates it before
 > ending. If anything here disagrees with reality, reality wins — fix the doc.
 
-**Last updated:** 2026-10-29 by Claude (504 report: host-stats re-run, droplet unchanged, still needs root swap). Prior: 2026-10-24 by Claude (eMudhra fix merged + v0.26.0 published; deploy blocked by droplet OOM — 2 GB/no swap, prod 502 for ~8 weeks pre-existing; needs root swap or resize)
-**Active branch:** `main` (all epic #251 slice branches merged and deleted; verify CI at bdb0ccc)
-**Driving plan / refs:** project `CLAUDE.md` (commands, CI protocol), `Alchymine PRD v7 FiveSystem.docx`
+**Last updated:** 2026-12-14 by Codex, with Opus and Neon (local release checks passed, remote CI pending)
+**Active branch:** `feat/purpose-path` based on `de7624d`, including both dependency commits from #338. No merge or production change.
+**Driving plan / refs:** #339 through #343, [owner playbook](docs/operations/growth.md), [release and recovery](docs/operations/purpose-release.md), `CLAUDE.md` and `Alchymine PRD v7 FiveSystem.docx`.
 
 ---
 
@@ -23,10 +23,10 @@
 
 | Thing | Value | How to check |
 | ----- | ----- | ------------ |
-| Backend tests | 3581 passed, 1 skipped | `$env:CELERY_ALWAYS_EAGER='true'; .venv\Scripts\python.exe -m pytest tests/ -q` |
-| Frontend tests | 725 passed (63 suites) | `cd alchymine/web; npm test` |
-| mypy / ruff | clean | `.venv\Scripts\python.exe -m mypy alchymine/` / `-m ruff check alchymine/` |
-| CI | green on main | `gh run list -R realsammyt/Alchymine --limit 3` |
+| Backend tests | Linux 3.11 and 3.12 each passed 4,147 with 6 skips in 112 s and 113 s. All 4,147 original outcomes matched and 6 new cases passed. Windows passed 4,119 with 34 skips in 64 s. Windows covered Compose, Linux covered shell scripts. Optional LangGraph passed separately (55). | Follow the [test loop](.agents/skills/test-loop/SKILL.md). Use two workers in CI and up to four locally. |
+| Frontend tests | 1,069 passed in 92 suites. Production build, lint, type check and 11 Playwright scenarios passed. | `cd alchymine/web; npm test -- --ci --runInBand` |
+| Static gates | Ruff, mypy (182 files), the pack boundary, templates, workflow lint and five skill checks passed. Bandit and the Python dependency audit passed. | `.venv\Scripts\python.exe -m mypy alchymine/ scripts/` and `-m ruff check alchymine/ scripts/` |
+| CI | Branch checks pending. Local Trivy scans of the exact API, worker and web images found no fixable high or critical vulnerabilities. The release smoke test passed at production resource limits. | Check the PR's Actions on its current commit. Leave issues open until CI and merge. |
 
 ---
 
@@ -39,14 +39,7 @@ revocable by unmount), a practice log, a deterministic ecology recommender, a
 daily protocol surface, and an integration loop that turns practice into
 tracked capacity change.
 
-Current position: the engine is a substrate for content that stays its
-author's. Packs mount from outside the repo, carry their own terms, and leave
-cleanly; the product ships only original content. The potential this opens,
-staged honestly: today, one person's daily practice loop, live end to end;
-next, third-party frameworks arriving as sovereign packs on their authors'
-terms; then group-scale practice ecologies, where individual loops compose
-into shared protocols and community-visible capacity change. Near-term build
-is scoped from the 2026-08-17 deliverability audit gap list (see row 10).
+The new entry point is an optional, private experiment at `/purpose`. Someone can try it on paper or without an account, save to an invited account, review what happened and choose another step. The five systems, optional assessment and practice library support this choice. Original seed content ships in-tree. External packs still require separate rights and attribution.
 
 ---
 
@@ -56,6 +49,7 @@ Statuses: `Not started` · `In progress` · `Blocked` · `Done`.
 
 | # | Item | Status | Updated | Note |
 | - | ---- | ------ | ------- | ---- |
+| 14 | Purpose Path, pilot and release safety | In progress | 2026-12-14 | #339 editable experiments, optional guest storage, account conflict handling, text and calendar exports. #330 practice library and 15 revised seeds. #325 saved prompts, #329/#331 repeat visits and phone reflow. #343 assessment snapshot and time-limited beta. #340/#239 public guides, sample, invitation controls and owner pilot. #246 cost model and #341 test-only receipts. #318/#319 account integrity, #274 logs and #342 encrypted delivery. Local checks passed. CI and owner review pending. |
 | 13 | eMudhra intermediate CA compromise remediation (8 keys disclosed 2026-10-20) | Blocked | 2026-10-24 | Code done: PR #333 merged (f8c9157, CI green, alch-reviewer APPROVE); anthropic<1 + sqlalchemy[asyncio]<2.1 caps, migration in #334. v0.26.0 PUBLISHED (Tyler's choice over the v0.25.2 hotfix draft, which is still a draft on branch hotfix/v0.25.2-emudhra); builds + smoke tests green, DEPLOY FAILED twice at step 1 (api image pull hit the 20m SSH timeout; layers download but extraction stalls). Prod still on 0.25.1 and DOWN (502) since ~8 weeks ago, before this work: web exited 137 eight weeks ago, worker 137 two months ago. Root cause from diagnose host-stats: droplet 1 vCPU / 2 GB / NO swap, 79 MB available, memory PSI full ~50%, load 33, kswapd 26% CPU, uvicorn --workers 4 respawning; compose limits total ~4.5 GB. Deploy user has no sudo, so swap can't be added from CI. Tyler: add swap as root from the DO console (or resize to 4 GB), then re-run the Release deploy job. |
 | 12 | Resilience/correctness session (slices 1-6: chat stream resilience #297+#313, integration merge race+note cap #292, profile create-or-update #314, practice reload hydration #312, ecology settings #269, skill attribution UI #308 + Button ring rider; slice 7 #304 cut with a written line) | Done | 2026-08-19 | 6 PRs squash-merged, every one behind an independent review: #316→aecc821 (+ blocking security PASS), #317→34cae01, #320→ee409b9 (4 review rounds; blocking silent-failure hunt found 2 blockers + 2 regressions in the fix rounds, all fixed red-first), #323→1178923 (REQUEST CHANGES→PASS, retry-unmount race), #327→d102b4d (pre-review WCAG audit, 3 contrast fixes, rings at computed /60), #328→0d3f220. Tests 3480→3581 backend (note: 2026-08-18 close-out figure 3441 was stale; verified 3480 at session start) / 623→725 web (+63 suites). Issues closed with evidence: #269 #292 #297 #308 #312 #313 #314. Live verification on a fresh 0001→0019 Postgres + PRODUCTION web build at 375px + desktop: #314 200-not-500, #312 reload keeps completions, #269 save recomputes protocol live at new size, free-plan crisis gets full resources not 402 (rail held), crisis turn persists and renders after reload, journey/nudge first-visit load. Found live and filed: #329 (dev StrictMode log-hydration give-up, dev-only), #330 (SkillDetailDrawer mounted nowhere — #308's block unreachable until the skills browser lands), #331 (journey chart 31px overflow at 375px, pre-existing PR #309). Follow-ups filed: #318 #319 #321 #322 #324 #325 #326 #329 #330 #331. Slice 7 (#304) deliberately NOT built: content authoring + public-surface shims, cut line on the issue. Awaiting Tyler: 26 new DRAFT strings (5 in PR #320 incl. interrupted-reply + unsaved-history notes, 1 in PR #317 note-cap refusal + cap value 20000, 1 in PR #323 log-read notice, 19 in PR #327 backend+settings UI), #275 ring sweep target is /60 by computation (evidence on the issue). |
 | 1 | Full-project review + 7 bug fixes (PR #206) | Done | 2026-07-02 | Squash-merged to main, all 10 CI checks green |
@@ -70,8 +64,9 @@ Statuses: `Not started` · `In progress` · `Blocked` · `Done`.
 | 10 | Deliverability audit of the practice layer's public claims (4 agents: runtime, pack contract, provenance, claims) | Done | 2026-08-17 | Provenance: product code, bundled pack and prompts carry zero third-party names or vocabulary; this file was the one leak and is now redacted (detail moved off-repo). Pack contract proven against the live loader: a synthetic 7-practice pack with a dependency graph loads, progresses and recommends; license/attribution refusals and revocation verified with caveats recorded. Claims audit: 18 of 23 public claims verified as written; 3 softened, 2 overclaims corrected in outreach drafts. Runtime walk complete on real Postgres (0001→0018 applied cleanly): protocol, log, balance/decline behavior, the full intention-to-outcome chain, revocation, library attribution, and both zero-cost chat gates proven in a live browser. Three product bugs found live: the chat page's deep links drop the practice coach scope (web/src/app/chat/page.tsx VALID_SYSTEMS, a sixth sync point slice 5 missed), the UI double-writes integration entries per practice (inflating outcome rows), and crisis resources sit behind the plan gate (a free user in crisis gets a 402 upsell). Gap list feeds the next session: those three first, then pack-declared dimensions (schema 2.1), daily re-engagement nudge, dashboard/journey practice surfaces (#266), CI pack-boundary check, envelope purge on unmount, healing-layer license fields (#265), encryption-key startup check |
 | 11 | Quality/safety session (audit gap list + #278 + #263/#279: crisis ungated, deep-link scopes, integration idempotency + migration 0019, SSE framing, safety gates on all six scopes, CI pack-boundary check, envelope purge, encryption-key startup check, healing-skills licensing #265, journey time series #266, daily nudge) | Done | 2026-08-18 | 11 PRs squash-merged, every one behind an independent review (blocking security PASS on slices 1/5/6c; silent-failure hunt on SSE; WCAG code audit on journey): #286→4a1e1e2, #287→de2c92d, #291→b18b8ca, #293→c028b44, #299→0b56cc6, #302→e28d0cf, #298→1a9367e, #301→55e8f1d, #306→17f58a9, #307→dc30e1c, #309→fde6328, #311→3bcaa85. Tests 3161→3441 backend, 526→623 web, zero regressions. Issues closed with evidence: #263 #265 #266 #278 #279 #283 #284 #285 #294 #295 #296 #310. Live UI pass on a fresh 0001→0019 Postgres stack: free-plan crisis gets resources not 402 (API + browser, practice/healing/unscoped), double-save yields one integration row with ciphertext note at rest, journey all four states at 375px + desktop, nudge render/dismiss/zero-request-when-dismissed, deep link lands on practice coach. Migration 0019 DEPLOY ORDER: on any DB that has served POST /practice/integration, run the #290 cleanup (Tyler-reviewed, preview-by-default) BEFORE migrating; 0019 refuses loudly on duplicates and deletes nothing. Awaiting Tyler: #290 cleanup script run, 7 new DRAFT strings (2 crisis general-scope frames in PR #302, 5 nudge strings in PR #311) plus journey-page copy inventory (PR #309), email-nudge channel decision (in-app shipped; Resend parked as spam surface), pack-boundary denylist seed extension (hash workflow in PR #301; Tyler holds the off-repo list). Follow-ups filed: #288 #289 #292 #297 #300 #303 #304 #305 #308 #312 #313 #314 |
 
-**Next action:** (1) Tyler: the epic #251 AWAITING list — external pack-licensing and partnership conversations (tracked off-repo; the design doc's section 8.4 external-pack contract is the technical basis), DRAFT copy review (inventories in PR #262/#277 bodies; the practice coach crisis-frame wrapper lines first), and the alchymine-foundations example pack content read (10 practices, speaks in Alchymine's voice); (2) Tyler: epic #221 parked items still open — 14 DRAFT upsell strings (PR #238 body), provisional allowance/budget numbers, provider-console caps, /pricing (#239); (3) Tyler: publish the auto-drafted release when ready to deploy (migrations 0016+0017+0018 run on deploy; 0018 is additive, forward-only in production); (4) Tyler, new from the 2026-08-18 session: run the #290 duplicate-row cleanup before any deploy that includes migration 0019 (cleanup-then-migrate order on any DB that served POST /practice/integration), review the 7 new DRAFT strings (PR #302 crisis frames first, then PR #311 nudge, PR #309 journey copy), decide the email-nudge channel (in-app shipped; Resend parked), extend the pack-boundary denylist seed from the off-repo list (workflow in PR #301); (5) DONE 2026-08-19: #297 #313 #292 #269 #308 #312 #314 all shipped and closed (row 12); (6) Tyler, new from the 2026-08-19 session: review the 26 new DRAFT strings (PR #320 chat resilience notes first, then PR #327 settings surface, PR #317 note-cap refusal, PR #323 log-read notice), confirm or retune integration_note_total_char_cap=20000, and make the #304 calls that gate the healing-skills migration (pack grouping, modality mapping, authored content — cut line on the issue); (7) NEXT session candidates: skills browser wiring #330 (unblocks #308's attribution actually being seen), #275 focus-ring sweep at the computed /60, Stripe/ToS//pricing (#239), journey chart 375px overflow #331, deleted-account token semantics #319, dev StrictMode log-hydration #329.
+**Next action:** Verify GitHub Actions on the feature PR and resolve failures before launch review. Leave merge and publication to Tyler. Before any deployment follow [the release checklist](docs/operations/purpose-release.md), including the #290 duplicate check before 0019, protected backup drill, capacity check, SSH host fingerprint, working reset mail and forward-only report transition. The October host state in row 13 is historical.
 
+**Owner review:** Pilot materials, new practice and assessment copy, professional review of service and privacy terms, third-party permissions and proposed prices remain open. Keep real checkout off. Prior decisions still pending include the #251 licensing conversations, #304 pack design, #221 allowances and console caps, integration note cap, optional email nudges, #275 focus checks and earlier draft copy reviews (especially crisis and quota messaging).
 _Correction 2026-08-12: PR #210 was already merged 2026-07-02 11:54 UTC; the "awaiting merge" status above was stale._
 
 ---
@@ -86,7 +81,7 @@ _Correction 2026-08-12: PR #210 was already merged 2026-07-02 11:54 UTC; the "aw
 
 ## 5. Open questions owned by the user (get answers before acting)
 
-_None currently._
+Pricing, public-facing copy and the timing of invitations need Tyler’s review before launch. See section 3.
 
 ---
 
@@ -97,12 +92,14 @@ _None currently._
 - A PR whose `mergeStateStatus` is `DIRTY` (merge conflict) silently gets **no CI run at all** — merge main in first, or CI appears "stuck".
 - Route registration order matters in FastAPI: literal paths (e.g. `/reports/diagnose`) must be registered before parameterized siblings.
 - Middleware: `add_middleware` is LIFO — last added is outermost. CORS must stay outside RateLimit.
-- Alembic migration head as of 2026-07-02: check `.venv\Scripts\python.exe -m alembic heads` before adding migrations; coordinate revision ids when parallel agents both add one.
+- Alembic head on this branch is 0023. Check `.venv\Scripts\python.exe -m alembic heads` before adding migrations; coordinate revision ids when parallel agents both add one.
 - `ruff format` runs in CI — always `ruff format alchymine/` before committing.
 
 ---
 
 ## 7. Activity log (newest first — append, don't overwrite)
+
+- 2026-12-14 (Codex, Opus and Neon) | #339 through #343, #325, #330 and related fixes on `feat/purpose-path`. After the requested pause and go-ahead, 1,182 identical Windows cases took 61.76 s serial and 26.90 s on four workers. All 2,680 SQLite connections closed. Isolated PostgreSQL and Redis checks covered 0019 to 0023, counter isolation, old and new jobs, encrypted PDFs and restore. Guest, member and operator checks passed. Stripe calls mocked. No production launch, outreach or charges.
 
 - **2026-10-30** — PR #336 (prod memory budget for 2 GB: api workers 2, celery concurrency 2, smaller pg/redis/container limits, capped zero-downtime temp containers). alch-reviewer APPROVE after one round (blocker was env files hardcoding CELERY_WORKER_CONCURRENCY=4), CI green, awaiting Tyler's merge. host-stats re-run: still no swap, 41 MB available. Tyler steps: (1) add swap as root from DO console, (2) set CELERY_WORKER_CONCURRENCY=2 in the droplet's .env.production if present, (3) merge #336 and publish the release.
 - **2026-10-29** — Tyler reported 504. Re-ran host-stats (run 40925685292): unchanged. Still no swap, 48 MB available, memory PSI full ~30-40%, load ~17-23, kswapd 26%; web + worker containers absent, api thrashing at 1 vCPU. Still waiting on root swap/resize from the DO console.

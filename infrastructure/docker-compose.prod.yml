@@ -1,16 +1,16 @@
 # ============================================================================
 # Alchymine - Production Overrides
-# Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+# Usage: docker compose --env-file ../.env.production -f docker-compose.yml -f docker-compose.prod.yml up -d
 # ============================================================================
 # ponytail: memory budget sized for a 2 GB droplet (+ swap). Reservations sum
 # to ~1.1 GB; limits are per-container ceilings. Raise them if the host grows.
-# Redis is also the Celery broker: allkeys-lru at 192mb can evict queued tasks
-# under pressure. Accepted at beta scale (dataset is tens of MB).
+# The broker must reject new writes under memory pressure instead of
+# evicting queued jobs. Check broker memory before increasing traffic.
 
 services:
   # ─── Nginx Reverse Proxy ─────────────────────────────────────────────
   nginx:
-    image: nginx:1.25-alpine
+    image: nginx:1.30.9-alpine
     container_name: alchymine-nginx
     restart: always
     ports:
@@ -85,10 +85,8 @@ services:
   # ─── API (FastAPI) — production settings ─────────────────────────────
   api:
     restart: always
-    ports: [] # Not exposed to host; nginx handles routing
-    env_file:
-      - path: ../.env.production
-        required: true
+    stop_grace_period: 120s
+    ports: !reset [] # Not exposed to host; nginx handles routing
     command: >
       uvicorn alchymine.api.main:app
       --host 0.0.0.0
@@ -97,10 +95,18 @@ services:
       --loop uvloop
       --http httptools
       --log-level warning
-      --access-log
+      --no-access-log
     environment:
       - ENVIRONMENT=production
       - LOG_LEVEL=WARNING
+      - RESEND_API_KEY=${RESEND_API_KEY:?Set the production reset mail key}
+      - EMAIL_FROM=${EMAIL_FROM:?Set a verified production sender}
+      - ALCHYMINE_ENCRYPTION_KEY=${ALCHYMINE_ENCRYPTION_KEY:?Set the existing encryption key}
+      - FRONTEND_URL=${FRONTEND_URL:-https://${DOMAIN:-alchymine.com}}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-https://${DOMAIN:-alchymine.com}}
+      - BLUEPRINT_SANDBOX_ENABLED=false
+      - STRIPE_TEST_SECRET_KEY=
+      - STRIPE_TEST_WEBHOOK_SECRET=
     deploy:
       resources:
         limits:
@@ -129,14 +135,14 @@ services:
 
   # ─── Worker (Celery) — production settings ───────────────────────────
   worker:
-    restart: always
-    env_file:
-      - path: ../.env.production
-        required: true
+    restart: unless-stopped
+    stop_grace_period: 650s
+    # One report or Chromium render at a time fits this host's 448 MiB
+    # worker budget. Old .env files can still request two or four slots.
     command: >
       celery -A alchymine.workers.celery_app worker
       --loglevel=${LOG_LEVEL:-info}
-      --concurrency=${CELERY_WORKER_CONCURRENCY:-2}
+      --concurrency=1
       --max-tasks-per-child=1000
       --queues=celery,reports
       --without-heartbeat
@@ -145,6 +151,7 @@ services:
     environment:
       - ENVIRONMENT=production
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - ALCHYMINE_ENCRYPTION_KEY=${ALCHYMINE_ENCRYPTION_KEY:?Set the existing encryption key}
     deploy:
       resources:
         limits:
@@ -178,10 +185,7 @@ services:
   # ─── Web (Next.js) — production settings ─────────────────────────────
   web:
     restart: always
-    ports: [] # Not exposed to host; nginx handles routing
-    env_file:
-      - path: ../.env.production
-        required: true
+    ports: !reset [] # Not exposed to host; nginx handles routing
     environment:
       - NODE_ENV=production
       - NODE_OPTIONS=--max-old-space-size=256
@@ -214,9 +218,6 @@ services:
   # ─── PDF Service — production settings ──────────────────────────────────
   pdf-service:
     restart: always
-    env_file:
-      - path: ../.env.production
-        required: true
     deploy:
       resources:
         limits:
@@ -234,12 +235,11 @@ services:
   # ─── PostgreSQL — production settings ────────────────────────────────
   db:
     restart: always
-    ports: [] # Do not expose to host in production
-    env_file:
-      - path: ../.env.production
-        required: true
+    ports: !reset [] # Do not expose to host in production
     command: >
       postgres
+      -c log_parameter_max_length=0
+      -c log_parameter_max_length_on_error=0
       -c shared_buffers=128MB
       -c effective_cache_size=512MB
       -c maintenance_work_mem=64MB
@@ -273,17 +273,9 @@ services:
   # ─── Redis — production settings ─────────────────────────────────────
   redis:
     restart: always
-    ports: [] # Do not expose to host in production
-    command: >
-      redis-server
-      --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
-      --appendonly yes
-      --maxmemory 192mb
-      --maxmemory-policy allkeys-lru
-      --save 900 1
-      --save 300 10
-      --save 60 10000
-      --tcp-backlog 511
+    ports: !reset [] # Do not expose to host in production
+    environment:
+      REDIS_MEMORY: 192mb
     deploy:
       resources:
         limits:
@@ -293,7 +285,6 @@ services:
           memory: 64m
           cpus: "0.25"
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
       interval: 10s
       timeout: 3s
       retries: 3

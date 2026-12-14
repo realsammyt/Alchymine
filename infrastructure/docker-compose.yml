@@ -11,7 +11,7 @@ services:
     container_name: alchymine-api
     restart: unless-stopped
     ports:
-      - "${API_PORT:-8000}:8000"
+      - "127.0.0.1:${API_PORT:-8000}:8000"
     environment:
       - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-alchymine}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@db:5432/${POSTGRES_DB:-alchymine}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
@@ -29,9 +29,43 @@ services:
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-["http://localhost:3000"]}
       - RESEND_API_KEY=${RESEND_API_KEY:-}
       - EMAIL_FROM=${EMAIL_FROM:-noreply@alchymine.app}
+      - FEEDBACK_NOTIFY_EMAIL=${FEEDBACK_NOTIFY_EMAIL:-}
       - FRONTEND_URL=${FRONTEND_URL:-http://localhost:3000}
-      - PDF_SERVICE_TOKEN=${PDF_SERVICE_TOKEN:?PDF_SERVICE_TOKEN must be set}
-      - PDF_SERVICE_URL=http://pdf-service:3001
+      - BLUEPRINT_SANDBOX_ENABLED=${BLUEPRINT_SANDBOX_ENABLED:-false}
+      - STRIPE_TEST_SECRET_KEY=${STRIPE_TEST_SECRET_KEY:-}
+      - STRIPE_TEST_WEBHOOK_SECRET=${STRIPE_TEST_WEBHOOK_SECRET:-}
+      - ADMIN_EMAIL
+      - EMAIL_PROVIDER
+      - ACCESS_TOKEN_EXPIRE_MINUTES
+      - REFRESH_TOKEN_EXPIRE_DAYS
+      - JWT_ALGORITHM
+      - LLM_BACKEND
+      - OLLAMA_BASE_URL
+      - OLLAMA_MODEL
+      - LLM_CHAT_MODEL
+      - LLM_PROMPT_CACHE_ENABLED
+      - LLM_PRICE_TABLE
+      - GLOBAL_DAILY_LLM_CALL_CEILING
+      - MONTHLY_LLM_SPEND_BUDGET_USD
+      - DAILY_SPEND_HEADROOM_FACTOR
+      - PLAN_ALLOWANCE_CENTS
+      - USAGE_LEDGER_ENABLED
+      - LEDGER_DEGRADED_RETRY_SECONDS
+      - GEMINI_MODEL
+      - GEMINI_IMAGE_COST_MICROS
+      - ART_CACHE_DIR
+      - DAILY_ART_GENERATIONS_PER_USER
+      - HEALING_SKILLS_EXTERNAL_DIR
+      - PRACTICE_PACK_DIRS
+      - PRACTICE_WEIGHT_BALANCE
+      - PRACTICE_WEIGHT_STALENESS
+      - PRACTICE_WEIGHT_PROGRESSION
+      - PRACTICE_WEIGHT_FEATURED
+      - PRACTICE_STALENESS_FULL_DAYS
+      - PRACTICE_BALANCE_WINDOW_DAYS
+      - PRACTICE_DECLINE_THRESHOLD
+      - PRACTICE_PROTOCOL_DEFAULT_SIZE
+      - INTEGRATION_NOTE_TOTAL_CHAR_CAP
     depends_on:
       db:
         condition: service_healthy
@@ -67,12 +101,12 @@ services:
       dockerfile: infrastructure/docker/Dockerfile.web
       args:
         APP_VERSION: ${APP_VERSION:-dev}
+        NEXT_PUBLIC_SITE_URL: ${NEXT_PUBLIC_SITE_URL:-https://alchymine.com}
     container_name: alchymine-web
     restart: unless-stopped
     ports:
-      - "${WEB_PORT:-3000}:3000"
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
     environment:
-      - NEXT_PUBLIC_API_URL=http://api:8000
       - NODE_ENV=production
     depends_on:
       api:
@@ -141,11 +175,25 @@ services:
     image: redis:7-alpine
     container_name: alchymine-redis
     restart: unless-stopped
-    command: redis-server --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD must be set} --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+      REDIS_MEMORY: 256mb
+    # Pass a hashed default-user ACL on stdin. Keep the password out of both
+    # process argument lists and let the image entrypoint drop privileges.
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        digest=$$(printf '%s' "$${REDIS_PASSWORD}" | sha256sum | cut -d' ' -f1)
+        test "$${#digest}" -eq 64
+        unset REDIS_PASSWORD
+        exec docker-entrypoint.sh redis-server - --appendonly yes --maxmemory "$${REDIS_MEMORY}" --maxmemory-policy noeviction --save 900 1 --save 300 10 --save 60 10000 --tcp-backlog 511 <<CONFIG
+        user default on resetpass #$${digest} ~* &* +@all
+        CONFIG
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$${REDIS_PASSWORD}" redis-cli ping | grep -qx PONG']
       interval: 10s
       timeout: 5s
       retries: 5
@@ -166,11 +214,11 @@ services:
     networks:
       - alchymine-net
 
-  # ─── Worker (Celery — same image as API) ─────────────────────────────────
+  # ─── Worker (Celery with Chromium for report PDFs) ─────────────────────────────────
   worker:
     build:
       context: ..
-      dockerfile: infrastructure/docker/Dockerfile.api
+      dockerfile: infrastructure/docker/Dockerfile.worker
     container_name: alchymine-worker
     restart: unless-stopped
     stop_grace_period: 120s
@@ -193,8 +241,18 @@ services:
 
       - ALCHYMINE_ENCRYPTION_KEY=${ALCHYMINE_ENCRYPTION_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
-      - PDF_SERVICE_TOKEN=${PDF_SERVICE_TOKEN:?PDF_SERVICE_TOKEN must be set}
-      - PDF_SERVICE_URL=http://pdf-service:3001
+      - LLM_BACKEND
+      - OLLAMA_BASE_URL
+      - OLLAMA_MODEL
+      - LLM_CHAT_MODEL
+      - LLM_PROMPT_CACHE_ENABLED
+      - LLM_PRICE_TABLE
+      - GLOBAL_DAILY_LLM_CALL_CEILING
+      - MONTHLY_LLM_SPEND_BUDGET_USD
+      - DAILY_SPEND_HEADROOM_FACTOR
+      - PLAN_ALLOWANCE_CENTS
+      - USAGE_LEDGER_ENABLED
+      - LEDGER_DEGRADED_RETRY_SECONDS
     depends_on:
       db:
         condition: service_healthy
@@ -235,13 +293,16 @@ services:
 
   # ─── PDF Service (Puppeteer) ──────────────────────────────────────────────
   pdf-service:
+    # Only for installations using the separate legacy renderer. The report
+    # worker has its own offline Playwright runtime.
+    profiles: ["legacy-pdf"]
     build:
       context: ..
       dockerfile: infrastructure/docker/Dockerfile.pdf
     container_name: alchymine-pdf
     restart: unless-stopped
     environment:
-      - PDF_SERVICE_TOKEN=${PDF_SERVICE_TOKEN:?PDF_SERVICE_TOKEN must be set}
+      - PDF_SERVICE_TOKEN=${PDF_SERVICE_TOKEN:-}
       - PDF_PORT=3001
     healthcheck:
       test:

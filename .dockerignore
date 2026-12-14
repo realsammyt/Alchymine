@@ -1,0 +1,22 @@
+# Python services and the PDF helper share this context. The Next.js image
+# has its own allowlist next to Dockerfile.web.
+**
+!pyproject.toml
+!alembic.ini
+!README.md
+!alchymine/**
+alchymine/web
+!infrastructure/docker/pdf-service/package*.json
+!infrastructure/docker/pdf-service/server.js
+**/__pycache__
+**/*.py[cod]
+**/.env*
+**/*.key
+**/*.secret
+**/*.pem
+**/*.sqlite*
+**/*.db
+**/*.log
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache

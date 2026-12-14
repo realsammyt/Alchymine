@@ -7,9 +7,7 @@
 # Celery, and automated backups.
 #
 # Usage (run ON the droplet after SSH'ing in):
-#   curl -sSL https://raw.githubusercontent.com/realsammyt/Alchymine/main/infrastructure/scripts/deploy-digitalocean.sh | bash
-#
-#   Or clone first:
+#   Review a checked-out revision before running as root.
 #   git clone https://github.com/realsammyt/Alchymine.git
 #   cd Alchymine
 #   bash infrastructure/scripts/deploy-digitalocean.sh
@@ -22,9 +20,9 @@
 # What this script does:
 #   1. Updates system packages and installs dependencies
 #   2. Installs Docker Engine + Docker Compose
-#   3. Configures UFW firewall (SSH, HTTP, HTTPS only)
+#   3. Configures UFW firewall (review existing rules)
 #   4. Creates non-root deploy user
-#   5. Clones or copies the Alchymine repo
+#   5. Installs the reviewed Git revision
 #   6. Generates secure secrets (.env.production)
 #   7. Obtains SSL certificate via Let's Encrypt
 #   8. Starts the full production stack
@@ -32,6 +30,7 @@
 #  10. Configures unattended security updates
 #
 # ============================================================================
+set +x
 set -euo pipefail
 
 # ── Color output helpers ─────────────────────────────────────────────────────
@@ -59,32 +58,62 @@ echo "  Alchymine — DigitalOcean Deployment"
 echo "============================================"
 echo ""
 
+DEPLOY_USER="alchymine"
+DEPLOY_HOME="/home/${DEPLOY_USER}"
+APP_DIR="${DEPLOY_HOME}/Alchymine"
+ENV_FILE="${APP_DIR}/.env.production"
+if [[ -e "${ENV_FILE}" || -L "${ENV_FILE}" ]]; then
+    error "Existing production settings found. Preserve the encryption key and use the release upgrade procedure."
+    exit 1
+fi
+if command -v docker >/dev/null && docker volume inspect alchymine-db-data >/dev/null 2>&1; then
+    error "Existing database volume found. Restore the matching settings before upgrading."
+    exit 1
+fi
+
+SOURCE_DIR=$(cd "$(dirname "$0")/../.." && pwd -P)
+SOURCE_COMMIT=$(git -C "$SOURCE_DIR" rev-parse --verify HEAD)
+if [[ -e "$APP_DIR" || -L "$APP_DIR" ]]; then
+    error "The installation directory is occupied. Inspect it before installing. Use a separate source checkout."
+    exit 1
+fi
+if ! git -C "$SOURCE_DIR" diff --quiet HEAD -- infrastructure/scripts/deploy-digitalocean.sh; then
+    error "Run the installer from the reviewed commit without local script edits."
+    exit 1
+fi
+
 # ── Collect required information ─────────────────────────────────────────────
 read -rp "Enter your domain name (e.g., alchymine.com): " DOMAIN
-if [[ -z "$DOMAIN" ]]; then
-    error "Domain name is required."
+DOMAIN="${DOMAIN,,}"
+if [[ ${#DOMAIN} -gt 249 || ! "$DOMAIN" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]]; then
+    error "Enter a DNS name without a scheme, port or path."
     exit 1
 fi
-
 read -rp "Enter your email for SSL certificates and alerts: " SSL_EMAIL
-if [[ -z "$SSL_EMAIL" ]]; then
-    error "Email is required."
+read -rp "Enter your verified Resend sender email: " EMAIL_FROM
+for address in "$SSL_EMAIL" "$EMAIL_FROM"; do
+    if [[ ! "$address" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
+        error "Use a plain contact address and sender address."
+        exit 1
+    fi
+done
+read -rsp "Enter your Resend API key: " RESEND_API_KEY
+echo
+read -rsp "Enter your Anthropic API key (optional): " ANTHROPIC_API_KEY
+echo
+if [[ ! "$RESEND_API_KEY" =~ ^re_[a-zA-Z0-9_-]+$ ]] ||
+   [[ -n "$ANTHROPIC_API_KEY" && ! "$ANTHROPIC_API_KEY" =~ ^sk-ant-[a-zA-Z0-9_-]+$ ]]; then
+    error "Check the format of your API keys."
     exit 1
-fi
-
-read -rsp "Enter your Anthropic API key (sk-ant-...): " ANTHROPIC_API_KEY
-echo  # newline after silent input
-if [[ -z "$ANTHROPIC_API_KEY" ]]; then
-    warn "No Anthropic API key provided. LLM features will fall back to Ollama."
-    ANTHROPIC_API_KEY=""
 fi
 
 # Confirm before proceeding
 echo ""
 info "Deployment configuration:"
+info "  Revision:   ${SOURCE_COMMIT}"
 info "  Domain:     ${DOMAIN}"
 info "  Email:      ${SSL_EMAIL}"
-info "  API key:    ${ANTHROPIC_API_KEY:+set (hidden)}${ANTHROPIC_API_KEY:-not set}"
+info "  Mail sender: ${EMAIL_FROM}"
 echo ""
 read -rp "Proceed with deployment? (y/N): " CONFIRM
 if [[ "${CONFIRM,,}" != "y" ]]; then
@@ -107,6 +136,8 @@ apt-get install -y -qq \
     gnupg \
     lsb-release \
     git \
+    cron \
+    python3 \
     ufw \
     fail2ban \
     unattended-upgrades \
@@ -126,10 +157,12 @@ else
     curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
     chmod a+r /etc/apt/keyrings/docker.asc
 
-    # Add the repository
+    # Read the codename from the Ubuntu host, outside the repository.
+    # shellcheck source=/dev/null
+    . /etc/os-release
     echo \
       "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu \
-      $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | \
+      ${VERSION_CODENAME:?Missing Ubuntu codename} stable" | \
       tee /etc/apt/sources.list.d/docker.list > /dev/null
 
     apt-get update -qq
@@ -144,8 +177,7 @@ systemctl start docker
 # ══════════════════════════════════════════════════════════════════════════════
 step "3/10" "Configuring firewall (UFW)"
 # ══════════════════════════════════════════════════════════════════════════════
-# Reset UFW to defaults, then only allow what we need
-ufw --force reset
+# Preserve existing rules. This installer targets a fresh host with SSH on port 22.
 ufw default deny incoming
 ufw default allow outgoing
 
@@ -158,7 +190,7 @@ ufw allow 443/tcp
 
 # Enable firewall
 ufw --force enable
-ok "Firewall configured: SSH (rate-limited), HTTP, HTTPS only."
+ok "Allowed SSH (rate-limited), HTTP and HTTPS. Check any existing rules."
 
 # ══════════════════════════════════════════════════════════════════════════════
 step "4/10" "Configuring fail2ban + SSH hardening"
@@ -183,23 +215,13 @@ systemctl enable fail2ban
 systemctl restart fail2ban
 ok "fail2ban configured: 3 failed SSH attempts = 24h ban."
 
-# Harden SSH config (disable password auth if key-based access is set up)
-if grep -q "^PubkeyAuthentication yes" /etc/ssh/sshd_config; then
-    sed -i 's/^#*PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config
-    sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
-    systemctl reload sshd
-    ok "SSH hardened: password auth disabled, key-only access."
-else
-    warn "SSH key auth not detected. Skipping password auth disable."
-    warn "Recommendation: Set up SSH keys and disable password auth manually."
-fi
+# A server option alone cannot tell us whether the operator has a working key.
+info "Verify a second SSH session with a key before disabling password access."
 
 # ══════════════════════════════════════════════════════════════════════════════
 step "5/10" "Creating deploy user + project directory"
 # ══════════════════════════════════════════════════════════════════════════════
-DEPLOY_USER="alchymine"
-DEPLOY_HOME="/home/${DEPLOY_USER}"
-APP_DIR="${DEPLOY_HOME}/Alchymine"
+
 
 if id "${DEPLOY_USER}" &>/dev/null; then
     ok "User '${DEPLOY_USER}' already exists."
@@ -211,42 +233,31 @@ fi
 # Ensure user is in docker group
 usermod -aG docker "${DEPLOY_USER}"
 
-# Clone or copy repo
-if [[ -d "${APP_DIR}/.git" ]]; then
-    ok "Repo already cloned at ${APP_DIR}."
-    cd "${APP_DIR}"
-    sudo -u "${DEPLOY_USER}" git pull origin main || true
-elif [[ -d "/root/Alchymine/.git" ]]; then
-    info "Copying repo from /root/Alchymine..."
-    cp -r /root/Alchymine "${APP_DIR}"
-    chown -R "${DEPLOY_USER}:${DEPLOY_USER}" "${APP_DIR}"
-    ok "Repo copied to ${APP_DIR}."
-else
-    info "Cloning Alchymine repository..."
-    sudo -u "${DEPLOY_USER}" git clone https://github.com/realsammyt/Alchymine.git "${APP_DIR}"
-    ok "Repo cloned to ${APP_DIR}."
-fi
+# An archive of the reviewed commit excludes local settings and stays
+# at the selected revision if the default branch moves during setup.
+sudo -u "$DEPLOY_USER" mkdir -m 0750 "$APP_DIR"
+git -C "$SOURCE_DIR" archive "$SOURCE_COMMIT" |
+    sudo -u "$DEPLOY_USER" tar -xf - --no-same-owner -C "$APP_DIR"
 
 cd "${APP_DIR}"
 
 # ══════════════════════════════════════════════════════════════════════════════
 step "6/10" "Generating secure production secrets"
 # ══════════════════════════════════════════════════════════════════════════════
-ENV_FILE="${APP_DIR}/.env.production"
-
-if [[ -f "${ENV_FILE}" ]]; then
-    warn ".env.production already exists. Backing up to .env.production.bak"
-    cp "${ENV_FILE}" "${ENV_FILE}.bak.$(date +%Y%m%d_%H%M%S)"
+# Check again after cloning. A copied file must never be overwritten.
+if [[ -e "$ENV_FILE" || -L "$ENV_FILE" ]] || docker volume inspect alchymine-db-data >/dev/null 2>&1; then
+    error "Settings or data already exist. Use the upgrade procedure."
+    exit 1
 fi
 
-# Generate cryptographically secure secrets
-API_SECRET=$(openssl rand -hex 32)
 JWT_SECRET=$(openssl rand -hex 32)
 DB_PASSWORD=$(openssl rand -hex 24)
 REDIS_PASSWORD=$(openssl rand -hex 24)
 ENCRYPTION_KEY=$(python3 -c "import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())")
-PDF_SERVICE_TOKEN=$(openssl rand -hex 32)
 
+(
+umask 077
+set -o noclobber
 cat > "${ENV_FILE}" << ENVEOF
 # ============================================================================
 # Alchymine — Production Environment (auto-generated $(date -u +%Y-%m-%dT%H:%M:%SZ))
@@ -260,7 +271,7 @@ SSL_EMAIL=${SSL_EMAIL}
 # ── Application ──────────────────────────────────────────────────────────────
 ENVIRONMENT=production
 LOG_LEVEL=WARNING
-ALLOWED_ORIGINS=["https://${DOMAIN}","https://www.${DOMAIN}"]
+ALLOWED_ORIGINS=https://${DOMAIN},https://www.${DOMAIN}
 
 # ── API Security ─────────────────────────────────────────────────────────────
 JWT_SECRET_KEY=${JWT_SECRET}
@@ -288,10 +299,15 @@ CELERY_BROKER_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
 CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD}@redis:6379/1
 
 # ── Celery ───────────────────────────────────────────────────────────────────
-CELERY_WORKER_CONCURRENCY=2
 
 # ── Next.js Frontend ─────────────────────────────────────────────────────────
-NEXT_PUBLIC_API_URL=https://${DOMAIN}/api
+NEXT_PUBLIC_API_URL=
+NEXT_PUBLIC_SITE_URL=https://${DOMAIN}
+FRONTEND_URL=https://${DOMAIN}
+EMAIL_FROM=${EMAIL_FROM}
+FEEDBACK_NOTIFY_EMAIL=${SSL_EMAIL}
+RESEND_API_KEY=${RESEND_API_KEY}
+BLUEPRINT_SANDBOX_ENABLED=false
 NEXT_PUBLIC_APP_NAME=Alchymine
 NEXT_PUBLIC_APP_URL=https://${DOMAIN}
 WEB_PORT=3000
@@ -299,18 +315,11 @@ API_PORT=8000
 
 # ── Claude API ───────────────────────────────────────────────────────────────
 ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
-LLM_PROVIDER=anthropic
-LLM_MODEL=claude-sonnet-4-20250514
-
-# ── PDF Service ──────────────────────────────────────────────────────────────
-# Shared bearer token used by the API/worker to authenticate with the PDF service.
-# Generated automatically during deployment — never share or commit this value.
-PDF_SERVICE_TOKEN=${PDF_SERVICE_TOKEN}
-PDF_SERVICE_URL=http://pdf-service:3001
 
 # ── Backup ───────────────────────────────────────────────────────────────────
 BACKUP_RETENTION=30
 ENVEOF
+)
 
 # Secure the env file
 chmod 600 "${ENV_FILE}"
@@ -327,7 +336,8 @@ echo ""
 
 # Use the existing init-ssl.sh script
 cd "${APP_DIR}/infrastructure/scripts"
-chmod +x init-ssl.sh
+# Domain was restricted to DNS labels before use as a literal replacement.
+sudo -u "$DEPLOY_USER" sed -i "s/alchymine\\.com/${DOMAIN}/g" ../nginx/nginx.conf ../nginx/ssl-params.conf
 bash init-ssl.sh
 
 cd "${APP_DIR}"
@@ -339,32 +349,15 @@ step "8/10" "Building and starting production stack"
 cd "${APP_DIR}/infrastructure"
 
 info "Building Docker images (this may take 5-10 minutes on first run)..."
-docker compose -f docker-compose.yml -f docker-compose.prod.yml build
-
-info "Starting all services..."
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
-
-# Wait for health checks to pass
-info "Waiting for services to become healthy..."
-MAX_WAIT=120
-ELAPSED=0
-while [[ $ELAPSED -lt $MAX_WAIT ]]; do
-    HEALTHY=$(docker compose -f docker-compose.yml -f docker-compose.prod.yml ps --format json 2>/dev/null | jq -s '[.[] | select(.Health == "healthy")] | length' 2>/dev/null || echo "0")
-    TOTAL=$(docker compose -f docker-compose.yml -f docker-compose.prod.yml ps --format json 2>/dev/null | jq -s 'length' 2>/dev/null || echo "0")
-
-    if [[ "$HEALTHY" -ge 5 ]]; then
-        break
-    fi
-
-    echo -ne "\r   Healthy: ${HEALTHY}/${TOTAL} services (${ELAPSED}s elapsed)..."
-    sleep 5
-    ELAPSED=$((ELAPSED + 5))
-done
-echo ""
-
-# Show final status
-docker compose -f docker-compose.yml -f docker-compose.prod.yml ps
-ok "Production stack is running."
+compose=(docker compose --env-file "$ENV_FILE" -f docker-compose.yml -f docker-compose.prod.yml)
+"${compose[@]}" config --quiet
+"${compose[@]}" build --pull
+info "Starting data services and creating the schema..."
+"${compose[@]}" up -d --wait --wait-timeout 120 db redis
+"${compose[@]}" run --rm --no-deps api alembic upgrade head
+"${compose[@]}" up -d --wait --wait-timeout 240
+"${compose[@]}" ps
+ok "Production services passed their startup checks."
 
 cd "${APP_DIR}"
 
@@ -372,17 +365,22 @@ cd "${APP_DIR}"
 step "9/10" "Setting up automated backups"
 # ══════════════════════════════════════════════════════════════════════════════
 BACKUP_DIR="${APP_DIR}/backups"
-mkdir -p "${BACKUP_DIR}"
-chown "${DEPLOY_USER}:${DEPLOY_USER}" "${BACKUP_DIR}"
+install -d -m 0700 -o "$DEPLOY_USER" -g "$DEPLOY_USER" "$BACKUP_DIR"
 
 # Make backup script executable
 chmod +x "${APP_DIR}/infrastructure/scripts/backup-db.sh"
 
 # Add daily backup cron job (runs at 3:00 AM server time)
-CRON_LINE="0 3 * * * cd ${APP_DIR} && bash infrastructure/scripts/backup-db.sh ${BACKUP_DIR} >> ${BACKUP_DIR}/backup.log 2>&1"
+CRON_LINE="0 3 * * * umask 077 && cd ${APP_DIR} && bash infrastructure/scripts/backup-db.sh ${BACKUP_DIR} >> ${BACKUP_DIR}/backup.log 2>&1"
 
 # Install cron job for deploy user (avoid duplicates)
-(crontab -u "${DEPLOY_USER}" -l 2>/dev/null | grep -v "backup-db.sh" ; echo "${CRON_LINE}") | crontab -u "${DEPLOY_USER}" -
+if ! existing=$(LC_ALL=C crontab -u "$DEPLOY_USER" -l 2>&1); then
+    [[ "$existing" == "no crontab for $DEPLOY_USER" ]] || { error "Cannot read deploy user's crontab."; exit 1; }
+    existing=""
+fi
+if [[ "$existing" != *"infrastructure/scripts/backup-db.sh"* ]]; then
+    printf '%s\n%s\n' "$existing" "$CRON_LINE" | crontab -u "$DEPLOY_USER" -
+fi
 ok "Daily database backup scheduled at 3:00 AM → ${BACKUP_DIR}"
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -430,13 +428,13 @@ echo "  Backups:      ${BACKUP_DIR} (daily at 3 AM)"
 echo ""
 echo "  Services running:"
 echo "    - Nginx      (reverse proxy + SSL)"
-echo "    - FastAPI    (4 workers)"
+echo "    - FastAPI    (2 workers)"
 echo "    - Next.js    (production build)"
-echo "    - Celery     (4 workers)"
+echo "    - Celery     (1 worker process)"
 echo "    - PostgreSQL (tuned for production)"
 echo "    - Redis      (AOF + RDB persistence)"
 echo "    - Certbot    (auto-renewal every 12h)"
-echo "    - PDF        (Puppeteer, internal-only network)"
+echo "    - Reports    (offline PDF rendering inside the worker)"
 echo ""
 echo "  Security:"
 echo "    - UFW firewall (SSH, HTTP, HTTPS only)"
@@ -451,13 +449,12 @@ echo "    su - ${DEPLOY_USER}"
 echo "    cd ${APP_DIR}/infrastructure"
 echo ""
 echo "    # View logs"
-echo "    docker compose -f docker-compose.yml -f docker-compose.prod.yml logs -f"
+echo "    docker compose --env-file ../.env.production -f docker-compose.yml -f docker-compose.prod.yml logs -f"
 echo ""
-echo "    # Restart services"
-echo "    docker compose -f docker-compose.yml -f docker-compose.prod.yml restart"
+echo "    # Before upgrading, read ../docs/operations/purpose-release.md"
 echo ""
 echo "    # Check service health"
-echo "    docker compose -f docker-compose.yml -f docker-compose.prod.yml ps"
+echo "    docker compose --env-file ../.env.production -f docker-compose.yml -f docker-compose.prod.yml ps"
 echo ""
 echo "    # Manual backup"
 echo "    bash ../infrastructure/scripts/backup-db.sh ../backups"
@@ -465,6 +462,6 @@ echo ""
 echo "  Next steps:"
 echo "    1. Verify: curl -I https://${DOMAIN}"
 echo "    2. Set up Cloudflare (see docs/guides/deployment-guide.md)"
-echo "    3. Test the application in your browser"
+echo "    3. Follow the deployment guide to initialize the first admin on an empty database."
 echo ""
 echo "============================================"

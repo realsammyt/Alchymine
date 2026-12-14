@@ -36,12 +36,14 @@ ARG APP_VERSION=dev
 # Empty string → relative URLs in the browser (nginx proxies /api/ to FastAPI).
 # Override for dev: NEXT_PUBLIC_API_URL=http://localhost:8000
 ARG NEXT_PUBLIC_API_URL=
+ARG NEXT_PUBLIC_SITE_URL=https://alchymine.com
 
 # Set build-time environment variables
 # NEXT_PUBLIC_* vars are baked into the client JS bundle at build time.
 ENV NEXT_TELEMETRY_DISABLED=1 \
     NODE_ENV=production \
     APP_VERSION=${APP_VERSION} \
+    NEXT_PUBLIC_SITE_URL=${NEXT_PUBLIC_SITE_URL} \
     NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
 
 # Build the Next.js application

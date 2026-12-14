@@ -44,6 +44,8 @@ Makefile    text eol=lf
 *.ttf       binary
 *.eot       binary
 *.pdf       binary
+# Keep the optional PDF service's Dockerfile reviewable as source.
+infrastructure/docker/Dockerfile.pdf text eol=lf diff merge !binary
 *.zip       binary
 *.tar.gz    binary
 *.lock      linguist-generated

@@ -10,9 +10,11 @@ on:
   pull_request:
     branches: [main, develop]
     paths:
+      - ".dockerignore"
       - "pyproject.toml"
       - "alchymine/web/package.json"
       - "alchymine/web/package-lock.json"
+      - "tests/e2e/package*.json"
       - "infrastructure/docker/**"
       - ".github/workflows/security.yml"
   workflow_dispatch: {}
@@ -36,7 +38,6 @@ jobs:
   pip-audit:
     name: "Audit: Python dependencies (pip-audit)"
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
@@ -60,14 +61,11 @@ jobs:
           pip-audit \
             --desc \
             --skip-editable \
-            --ignore-vuln CVE-2024-23342 \
             --format json \
             --output pip-audit-results.json || true
 
           # Display results in human-readable form
-          # CVE-2024-23342: ecdsa Minerva timing attack — no fix planned by maintainer;
-          # we use HMAC (HS256) for JWT, not ECDSA, so this is not exploitable.
-          pip-audit --desc --skip-editable --ignore-vuln CVE-2024-23342
+          pip-audit --desc --skip-editable
 
       - name: Upload pip-audit results
         if: always()
@@ -83,7 +81,6 @@ jobs:
   npm-audit:
     name: "Audit: Node dependencies (npm audit)"
     runs-on: ubuntu-latest
-    continue-on-error: true
     defaults:
       run:
         working-directory: alchymine/web
@@ -104,6 +101,7 @@ jobs:
         run: |
           npm audit --audit-level=high --json > ../../npm-audit-results.json 2>&1 || true
           npm audit --audit-level=high
+          npm --prefix ../../tests/e2e audit --package-lock-only --audit-level=high
 
       - name: Upload npm audit results
         if: always()
@@ -203,40 +201,25 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           docker run --rm \
-            -v "${{ github.workspace }}:/repo" \
+            -v "${{ github.workspace }}:/repo:ro" \
             trufflesecurity/trufflehog:latest \
             git file:///repo \
             --since-commit ${{ github.event.pull_request.base.sha }} \
-            --fail \
-            --json \
-            > trufflehog-results.json 2>&1 || {
-              echo "::error::TruffleHog found potential secrets in the PR diff"
-              cat trufflehog-results.json
+            --fail --json > /dev/null 2>&1 || {
+              echo "::error::Secret scan did not pass. Inspect this branch locally."
               exit 1
             }
 
-      - name: Run TruffleHog (full history — scheduled)
+      - name: Run TruffleHog (full history)
         if: github.event_name == 'schedule'
         run: |
           docker run --rm \
-            -v "${{ github.workspace }}:/repo" \
+            -v "${{ github.workspace }}:/repo:ro" \
             trufflesecurity/trufflehog:latest \
-            git file:///repo \
-            --fail \
-            --json \
-            > trufflehog-results.json 2>&1 || {
-              echo "::warning::TruffleHog found potential secrets in repository history"
-              cat trufflehog-results.json
+            git file:///repo --fail --json > /dev/null 2>&1 || {
+              echo "::error::Secret scan did not pass. Inspect the repository locally."
+              exit 1
             }
-
-      - name: Upload TruffleHog results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: trufflehog-results
-          path: trufflehog-results.json
-          retention-days: 30
-          if-no-files-found: ignore
 
   # ──────────────────────────────────────────────
   # Container scanning — Trivy
@@ -247,14 +230,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [api, web]
+        image: [api, web, worker]
         include:
           - image: api
             context: .
             dockerfile: infrastructure/docker/Dockerfile.api
+            runtime: runtime
+          - image: worker
+            context: .
+            dockerfile: infrastructure/docker/Dockerfile.worker
+            runtime: runtime
           - image: web
             context: .
             dockerfile: infrastructure/docker/Dockerfile.web
+            runtime: runner
     steps:
       - uses: actions/checkout@v4
 
@@ -266,6 +255,8 @@ jobs:
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
+          pull: true
+          no-cache-filters: ${{ matrix.runtime }}
           push: false
           load: true
           tags: alchymine-${{ matrix.image }}:scan
@@ -332,18 +323,23 @@ jobs:
           echo "  trivy:        ${{ needs.trivy.result }}"
 
           # TruffleHog (secrets) is always a hard fail
-          if [[ "${{ needs.trufflehog.result }}" == "failure" ]]; then
-            echo "::error::CRITICAL: Secrets detected — this is a blocking failure."
+          if [[ "${{ needs.trufflehog.result }}" != "success" ]]; then
+            echo "::error::Secret scan did not pass."
             exit 1
           fi
 
           # Report on other scan results (non-blocking on schedule, blocking on PR)
           FAILED=0
-          for job in pip-audit npm-audit bandit trivy; do
-            result="${{ needs[job].result }}"
-            if [[ "$result" == "failure" ]]; then
+          declare -A checks=(
+            [pip-audit]="${{ needs.pip-audit.result }}"
+            [npm-audit]="${{ needs.npm-audit.result }}"
+            [bandit]="${{ needs.bandit.result }}"
+            [trivy]="${{ needs.trivy.result }}"
+          )
+          for job in "${!checks[@]}"; do
+            if [[ "${checks[$job]}" != "success" ]]; then
               FAILED=$((FAILED + 1))
-              echo "::warning::$job reported vulnerabilities."
+              echo "::warning::$job did not pass."
             fi
           done
 
