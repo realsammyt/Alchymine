@@ -155,6 +155,18 @@ describe("reviewCalendar", () => {
     expect(uid(reviewCalendar("2026-12-08", now))).not.toBe(uid(ics));
   });
 
+  it("uses only 128 bits of Web Crypto randomness for the event UID", () => {
+    const bytes = Uint8Array.from({ length: 16 }, (_, index) => index);
+    const random = jest.spyOn(crypto, "getRandomValues").mockReturnValueOnce(bytes);
+    try {
+      const calendar = reviewCalendar("2026-12-08", now);
+      expect(random).toHaveBeenCalledWith(new Uint8Array(16));
+      expect(calendar).toContain("\r\nUID:000102030405060708090a0b0c0d0e0f\r\n");
+    } finally {
+      random.mockRestore();
+    }
+  });
+
   it.each([
     "",
     "2026-2-8",

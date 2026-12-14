@@ -174,9 +174,11 @@ export function reviewCalendar(
     .toISOString()
     .replace(/[-:]/g, "")
     .replace(/\.\d{3}/, "");
-  const uid = `${compactDay(parts)}-${now.getTime().toString(36)}-${Math.random()
-    .toString(36)
-    .slice(2, 12)}@alchymine`;
+  // Opaque event ID (RFC 7986 §5.3). getRandomValues also works on local
+  // HTTP installations where randomUUID may be unavailable.
+  const uid = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
 
   const lines = [
     "BEGIN:VCALENDAR",

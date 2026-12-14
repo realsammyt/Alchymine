@@ -37,15 +37,31 @@ export function TextCopy({ path, label = "Download plan and notes", guest = fals
 }
 
 function Takeaway({ path, current, guest }: { path: PurposePath; current: PurposeExperiment; guest: boolean }) {
+  const [failedDay, setFailedDay] = useState<string | null>(null);
+
+  function downloadReview() {
+    try {
+      download("review.ics", "text/calendar;charset=utf-8", reviewCalendar(current.review_day));
+      setFailedDay(null);
+    } catch {
+      setFailedDay(current.review_day);
+    }
+  }
+
   return (
     <section className="path-takeaway" aria-labelledby="takeaway-title">
       <h2 id="takeaway-title">Take it with you</h2>
       {!current.review && <>
-        <button type="button" className={underline}
-          onClick={() => download("review.ics", "text/calendar;charset=utf-8", reviewCalendar(current.review_day))}>
+        <button type="button" className={underline} onClick={downloadReview}>
           Add review to calendar
         </button>
-        <p className="path-hint">Open the .ics file in your calendar. Only the review date and a general prompt are included.</p>
+        {failedDay === current.review_day ? (
+          <p className="path-hint" role="alert">
+            We couldn’t create the calendar file. Try again or add a reminder for {anchorDayLabel(parseDayKey(current.review_day))} in your calendar.
+          </p>
+        ) : (
+          <p className="path-hint">Open the .ics file in your calendar. Only the review date and a general prompt are included.</p>
+        )}
       </>}
       <TextCopy path={path} guest={guest} />
       <p className="path-hint">This text file includes all your experiments and personal notes. Keep it somewhere private.</p>

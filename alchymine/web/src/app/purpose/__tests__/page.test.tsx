@@ -1,12 +1,14 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import PurposePage from "../page";
 import { ApiError, deletePurpose, getPurpose, savePurpose } from "@/lib/api";
-import { localDayKey } from "@/lib/localDay";
+import { anchorDayLabel, localDayKey, parseDayKey } from "@/lib/localDay";
+import { download } from "@/lib/download";
 import { noticingExperiment } from "@/lib/purposeIdeas";
 import { bringIdea, ideaText, takeIdea } from "@/lib/assessmentIdeas";
 import { GUEST_PATH_KEY } from "@/lib/purposeStorage";
 
 let mockMember: string | null;
+jest.mock("@/lib/download", () => ({ download: jest.fn() }));
 jest.mock("@/lib/AuthContext", () => ({
   useAuth: () => ({ user: mockMember ? { id: mockMember } : null, isLoading: false }),
 }));
@@ -36,6 +38,34 @@ beforeEach(() => {
   window.history.replaceState(null, "", "/purpose");
   mockMember = null;
   localStorage.clear();
+});
+
+it("offers a manual review date when secure calendar creation fails and lets the guest retry", async () => {
+  render(<PurposePage />);
+  chooseStarter();
+  click("Start my experiment");
+  await screen.findByText("Add review to calendar");
+  const random = jest.spyOn(crypto, "getRandomValues").mockImplementationOnce(() => {
+    throw new Error("private browser error");
+  });
+  try {
+    click("Add review to calendar");
+    expect(download).not.toHaveBeenCalled();
+    const notice = screen.getByRole("alert");
+    expect(notice).toHaveTextContent(anchorDayLabel(parseDayKey(experiment.review_day)));
+    expect(notice).not.toHaveTextContent("private browser error");
+    click("Download plan and notes");
+    expect(download).toHaveBeenCalledWith(
+      "my-purpose-path.txt", expect.any(String), expect.any(String),
+    );
+  } finally {
+    random.mockRestore();
+  }
+  click("Add review to calendar");
+  expect(download).toHaveBeenCalledWith(
+    "review.ics", expect.any(String), expect.stringContaining("BEGIN:VCALENDAR"),
+  );
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 it("lets guests go from an uncertain start to a full reflection and another try without persisting anything", async () => {

@@ -146,7 +146,10 @@ test("a shared guide becomes a private plan with an optional device copy", async
     await button(label).click();
     const data = await readFile(await (await file).path(), "utf8");
     expect(data.includes(privateText)).toBe(containsNotes);
-    if (!containsNotes) expect(data).toContain("BEGIN:VCALENDAR");
+    if (!containsNotes) {
+      expect(data).toContain("BEGIN:VCALENDAR");
+      expect(data).toMatch(/\r\nUID:[0-9a-f]{32}\r\n/);
+    }
   }
   await button("Keep in this browser").click();
   await expect(page.getByText("Saved in this browser.")).toBeVisible();
