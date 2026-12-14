@@ -1,0 +1,4 @@
+interface:
+  display_name: "Alchymine Growth Review"
+  short_description: "Review weekly demand and draft one experiment"
+  default_prompt: "Use $alchymine-growth to review our aggregate activity and choose the next experiment."
