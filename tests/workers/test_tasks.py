@@ -17,6 +17,8 @@ from unittest.mock import AsyncMock, patch  # noqa: E402
 
 import pytest  # noqa: E402
 import pytest_asyncio  # noqa: E402
+from celery.app.trace import build_tracer  # noqa: E402
+from celery.backends.base import KeyValueStoreBackend  # noqa: E402
 from cryptography.fernet import Fernet  # noqa: E402
 from sqlalchemy.ext.asyncio import (  # noqa: E402
     AsyncEngine,
@@ -37,6 +39,7 @@ from alchymine.db.base import Base  # noqa: E402
 from alchymine.db.repository import get_report  # noqa: E402
 from alchymine.workers.celery_app import celery_app  # noqa: E402
 from alchymine.workers.tasks import (  # noqa: E402
+    _GENERATION_FAILED,
     _now_iso,
     _run_async,
     _serialise_orchestrator_result,
@@ -44,7 +47,6 @@ from alchymine.workers.tasks import (  # noqa: E402
     generate_pdf_report,
     generate_report,
 )
-
 
 # ── Fixtures ─────────────────────────────────────────────────────────────
 
@@ -240,8 +242,8 @@ class TestGenerateReportTask:
 
             result = generate_report.apply(args=["test-report-1", "Tell me about numerology"]).get()
 
-            assert isinstance(result, dict)
-            assert result["request_id"] == "fake-request-id"
+            # Status only: Celery logs return values, so the body stays in the row.
+            assert result == {"report_id": "test-report-1", "status": "complete"}
 
             # Verify DB state
             report = _run_async(_get_report_from_db(engine, "test-report-1"))
@@ -271,8 +273,13 @@ class TestGenerateReportTask:
             report = _run_async(_get_report_from_db(engine, "test-fail-1"))
             assert report is not None
             assert report.status == "failed"
-            assert "Something went wrong" in report.error
-            assert result["status"] == "failed"
+            # The owner reads this field: a generic message, never the raw exception.
+            assert report.error == _GENERATION_FAILED
+            assert result == {
+                "error": _GENERATION_FAILED,
+                "report_id": "test-fail-1",
+                "status": "failed",
+            }
 
     def test_report_created_if_missing(self, engine, mock_orchestrator_result):
         """Task should create a DB row if one is not pre-seeded."""
@@ -382,6 +389,131 @@ class TestGenerateReportTask:
             assert report_b.status == "complete"
             assert report_a.user_input == "input a"
             assert report_b.user_input == "input b"
+
+
+# ── Private delivery (#342) ──────────────────────────────────────────────
+
+_PROFILE = {"full_name": "Ada Lovelace", "intention": "career", "intentions": ["career", "money"]}
+
+
+def _seed_pending(engine, report_id: str, status: str = "pending") -> None:
+    """Seed a row the way the API does: private input in the encrypted row."""
+    from alchymine.db.base import get_async_session_factory
+    from alchymine.db.repository import create_report
+
+    async def _insert():
+        async with get_async_session_factory(engine)() as sess:
+            await create_report(
+                sess,
+                report_id=report_id,
+                status=status,
+                user_input="what is my path",
+                user_profile=_PROFILE,
+            )
+            await sess.commit()
+
+    _run_async(_insert())
+
+
+class TestIdOnlyJobs:
+    """The API queues only the report id; the worker reads the rest from the row."""
+
+    def test_reads_input_and_intentions_from_the_row(self, engine, mock_orchestrator_result):
+        _seed_pending(engine, "id-only")
+        with patch("alchymine.workers.tasks.MasterOrchestrator") as MockOrch:
+            instance = MockOrch.return_value
+            instance.process_request = AsyncMock(return_value=mock_orchestrator_result)
+
+            result = generate_report.apply(args=["id-only"]).get()
+
+        instance.process_request.assert_called_once_with(
+            "what is my path", _PROFILE, intention="career", intentions=["career", "money"]
+        )
+        assert result == {"report_id": "id-only", "status": "complete"}
+        assert _run_async(_get_report_from_db(engine, "id-only")).status == "complete"
+
+    def test_missing_row_creates_nothing(self, engine):
+        with patch("alchymine.workers.tasks.MasterOrchestrator") as MockOrch:
+            result = generate_report.apply(args=["ghost"]).get()
+
+        MockOrch.assert_not_called()
+        assert result["status"] == "failed"
+        assert _run_async(_get_report_from_db(engine, "ghost")) is None
+
+    def test_redelivered_job_for_a_complete_report_does_not_regenerate(self, engine):
+        _seed_pending(engine, "done", status="complete")
+        with patch("alchymine.workers.tasks.MasterOrchestrator") as MockOrch:
+            result = generate_report.apply(args=["done"]).get()
+
+        MockOrch.assert_not_called()
+        assert result == {"report_id": "done", "status": "complete"}
+
+
+class _RecordingBackend(KeyValueStoreBackend):
+    """In-memory result backend: anything Celery would store lands in ``data``."""
+
+    def __init__(self, app):
+        super().__init__(app=app)
+        self.data: dict = {}
+
+    def get(self, key):
+        return self.data.get(key)
+
+    def mget(self, keys):
+        return [self.data.get(k) for k in keys]
+
+    def set(self, key, value):
+        self.data[key] = value
+
+    def delete(self, key):
+        self.data.pop(key, None)
+
+
+class TestNothingPrivateReachesTheResultBackend:
+    """A real (non-eager) Celery trace stores neither report bodies nor raw failures."""
+
+    def _trace(self, args: list) -> dict:
+        task = celery_app.tasks[generate_report.name]  # the registered task, as a worker sees it
+        backend = _RecordingBackend(celery_app)
+        task.backend = backend
+        try:
+            trace = build_tracer(task.name, task, app=celery_app, eager=False, propagate=False)
+            trace(f"task-{args[0]}", args, {}, {"id": f"task-{args[0]}"})
+        finally:
+            task.backend = None
+        return backend.data
+
+    def test_both_tasks_ignore_results(self):
+        for task in (generate_report, generate_pdf_report):
+            assert task.ignore_result is True
+            assert task.store_errors_even_if_ignored is False
+
+    def test_success_stores_nothing(self, engine, mock_orchestrator_result):
+        with (
+            patch("alchymine.workers.tasks.MasterOrchestrator") as MockOrch,
+            patch.object(generate_pdf_report, "delay"),
+        ):
+            MockOrch.return_value.process_request = AsyncMock(return_value=mock_orchestrator_result)
+            assert self._trace(["traced-ok", "Ada's private question", _PROFILE]) == {}
+        assert _run_async(_get_report_from_db(engine, "traced-ok")).status == "complete"
+
+    def test_raw_failure_stores_nothing(self, engine):
+        _seed_pending(engine, "traced-fail")
+        with patch(
+            "alchymine.workers.tasks._db_get_report",
+            side_effect=RuntimeError("Ada's private question"),
+        ):
+            assert self._trace(["traced-fail"]) == {}
+
+    def test_harness_does_see_stored_results(self, engine):
+        """Control: with results on, the same trace does write, so the tests above mean something."""
+        # The instance _trace runs: reloaded apps each get their own copy of a shared task.
+        _seed_pending(engine, "traced-control")
+        with (
+            patch.object(celery_app.tasks[generate_report.name], "ignore_result", False),
+            patch("alchymine.workers.tasks._db_get_report", side_effect=RuntimeError("boom")),
+        ):
+            assert self._trace(["traced-control"]) != {}
 
 
 # ── DB helper for test assertions ────────────────────────────────────────

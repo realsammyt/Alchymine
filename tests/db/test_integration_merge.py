@@ -319,3 +319,241 @@ class TestTwoWriters:
             assert "the self-check answer" in note
             assert "what actually happened" in note
             assert rows[0].capacity_delta == 1
+
+
+# ─── Which prompt saved (#325) ──────────────────────────────────────────
+
+
+async def _markers(session: AsyncSession, user_id: str, log_id: str) -> tuple[Any, Any]:
+    entry = (
+        await session.execute(repository.integration_entry_select(user_id, log_id))
+    ).scalar_one()
+    return entry.self_check_saved, entry.reading_saved
+
+
+async def _completion(session: AsyncSession) -> tuple[str, str]:
+    user = User()
+    session.add(user)
+    await session.flush()
+    log = await _log_row(session, user.id)
+    return user.id, log.id
+
+
+class TestPromptMarkers:
+    """The markers say which prompt answered; the note never does.
+
+    Either prompt can write the note, so nothing is inferred from it. A
+    save names its prompt with *source* or the marker it could have
+    answered becomes unknown, never a guess.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("source", "expected"),
+        [("self_check", (True, False)), ("reading", (False, True)), (None, (None, None))],
+    )
+    async def test_the_first_save_marks_only_its_own_prompt(
+        self, session: AsyncSession, source: Any, expected: tuple[Any, Any]
+    ) -> None:
+        user_id, log_id = await _completion(session)
+
+        await repository.upsert_integration_entry(
+            session,
+            user_id=user_id,
+            practice_log_id=log_id,
+            purpose=PURPOSE,
+            note="A note either prompt could have written.",
+            source=source,
+        )
+
+        assert await _markers(session, user_id, log_id) == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("first", ["self_check", "reading"])
+    async def test_either_order_ends_with_both_answered(
+        self, session: AsyncSession, first: Any
+    ) -> None:
+        user_id, log_id = await _completion(session)
+        second = "reading" if first == "self_check" else "self_check"
+
+        for source in (first, second):
+            await repository.upsert_integration_entry(
+                session,
+                user_id=user_id,
+                practice_log_id=log_id,
+                purpose=PURPOSE,
+                note=f"from the {source}",
+                source=source,
+            )
+
+        assert await _markers(session, user_id, log_id) == (True, True)
+
+    @pytest.mark.asyncio
+    async def test_a_save_naming_no_prompt_unsettles_a_not_yet_but_keeps_a_yes(
+        self, session: AsyncSession
+    ) -> None:
+        """A legacy client's save may have answered the other prompt; it cannot undo one."""
+        user_id, log_id = await _completion(session)
+        await repository.upsert_integration_entry(
+            session, user_id=user_id, practice_log_id=log_id, purpose=PURPOSE, source="reading"
+        )
+        assert await _markers(session, user_id, log_id) == (False, True)
+
+        await repository.upsert_integration_entry(
+            session, user_id=user_id, practice_log_id=log_id, purpose=PURPOSE, note="legacy"
+        )
+
+        assert await _markers(session, user_id, log_id) == (None, True)
+
+    @pytest.mark.asyncio
+    async def test_a_named_save_on_an_unmarked_entry_does_not_guess_the_other(
+        self, session: AsyncSession
+    ) -> None:
+        """An entry from before the markers keeps its old note's provenance unknown."""
+        user_id, log_id = await _completion(session)
+        session.add(
+            IntegrationEntry(
+                user_id=user_id, practice_log_id=log_id, purpose=PURPOSE, note="written long ago"
+            )
+        )
+        await session.flush()
+
+        await repository.upsert_integration_entry(
+            session,
+            user_id=user_id,
+            practice_log_id=log_id,
+            purpose=PURPOSE,
+            note="today's self-check",
+            source="self_check",
+        )
+
+        assert await _markers(session, user_id, log_id) == (True, None)
+
+    @pytest.mark.asyncio
+    async def test_a_refused_save_marks_nothing(
+        self, session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        user_id, log_id = await _completion(session)
+        await repository.upsert_integration_entry(
+            session,
+            user_id=user_id,
+            practice_log_id=log_id,
+            purpose=PURPOSE,
+            note="0123456789",
+            source="self_check",
+        )
+        monkeypatch.setattr(repository, "_integration_note_cap", lambda: 12)
+
+        with pytest.raises(IntegrationNoteFull):
+            await repository.upsert_integration_entry(
+                session,
+                user_id=user_id,
+                practice_log_id=log_id,
+                purpose=PURPOSE,
+                note="too much to fit",
+                source="reading",
+            )
+
+        assert await _markers(session, user_id, log_id) == (True, False)
+
+    @pytest.mark.asyncio
+    async def test_a_save_that_loses_the_insert_race_still_marks_its_prompt(
+        self, session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The concurrent first-save path: DO NOTHING, re-select, merge.
+
+        The first read is made to miss a row another writer already
+        committed, which is the window the race opens. The insert then
+        does nothing, and the merge it falls through to has to carry
+        this save's marker onto the other writer's row.
+        """
+        user_id, log_id = await _completion(session)
+        await repository.upsert_integration_entry(
+            session,
+            user_id=user_id,
+            practice_log_id=log_id,
+            purpose=PURPOSE,
+            note="the other writer's self-check",
+            source="self_check",
+        )
+
+        original = repository._get_integration_entry
+        calls = 0
+
+        async def _first_read_misses(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            return None if calls == 1 else await original(*args, **kwargs)
+
+        monkeypatch.setattr(repository, "_get_integration_entry", _first_read_misses)
+
+        stored, created = await repository.upsert_integration_entry(
+            session,
+            user_id=user_id,
+            practice_log_id=log_id,
+            purpose=PURPOSE,
+            note="this writer's reading",
+            source="reading",
+        )
+
+        assert calls == 2
+        assert created is False
+        assert (stored.self_check_saved, stored.reading_saved) == (True, True)
+        rows = (
+            (
+                await session.execute(
+                    select(IntegrationEntry).where(IntegrationEntry.user_id == user_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(rows) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_replayed_named_save_changes_nothing(self, session: AsyncSession) -> None:
+        user_id, log_id = await _completion(session)
+        for _ in range(2):
+            stored, _created = await repository.upsert_integration_entry(
+                session,
+                user_id=user_id,
+                practice_log_id=log_id,
+                purpose=PURPOSE,
+                note="the same save, retried",
+                source="self_check",
+            )
+
+        assert stored.note == "the same save, retried"
+        assert await _markers(session, user_id, log_id) == (True, False)
+
+
+class TestPromptMarkersAcrossWriters:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("first", ["self_check", "reading"])
+    async def test_two_sessions_in_either_order_leave_both_answered(
+        self, writers: async_sessionmaker[AsyncSession], first: Any
+    ) -> None:
+        """Each prompt's save in its own committed transaction, as two requests are."""
+        async with writers() as setup:
+            user_id, log_id = await _completion(setup)
+            await setup.commit()
+
+        second = "reading" if first == "self_check" else "self_check"
+        for source in (first, second):
+            async with writers() as writer:
+                await repository.upsert_integration_entry(
+                    writer,
+                    user_id=user_id,
+                    practice_log_id=log_id,
+                    purpose=PURPOSE,
+                    note=f"from the {source}",
+                    source=source,
+                )
+                await writer.commit()
+
+        async with writers() as reader:
+            assert await _markers(reader, user_id, log_id) == (True, True)
+            entry = (
+                await reader.execute(repository.integration_entry_select(user_id, log_id))
+            ).scalar_one()
+            assert entry.note == _joined(f"from the {first}", f"from the {second}")

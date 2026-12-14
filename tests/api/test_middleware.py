@@ -14,14 +14,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import fakeredis.aioredis
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from alchymine.api.middleware import (
+    DEFAULT_EXACT_ROUTE_LIMITS,
     DEFAULT_ROUTE_LIMITS,
     ErrorHandlerMiddleware,
     RateLimitMiddleware,
@@ -98,11 +99,7 @@ def _get_fake_redis():
 
 
 def _patch_redis(fake_redis):
-    """Return a context manager that patches redis.asyncio.from_url to return fake_redis.
-
-    The fake_redis instance already responds to ping(), so the middleware
-    connectivity check will succeed.
-    """
+    """Replace the shared counter store with an isolated Redis client."""
     return patch("redis.asyncio.from_url", return_value=fake_redis)
 
 
@@ -175,6 +172,22 @@ class TestRequestLoggingMiddleware:
             client.get("/hello")
         log_messages = [r.message for r in caplog.records]
         assert any("/hello" in msg for msg in log_messages)
+
+    def test_log_uses_route_template_and_never_raw_or_unknown_path(self, caplog):
+        app = _make_logging_app()
+
+        @app.get("/reports/{report_id}")
+        async def report(report_id: str):
+            return {"ok": True}
+
+        with caplog.at_level(logging.INFO, logger="alchymine.api"):
+            client = TestClient(app)
+            assert client.get("/reports/private-row?x=private-query").status_code == 200
+            assert client.get("/private-unknown").status_code == 404
+        messages = [r.message for r in caplog.records if r.name == "alchymine.api"]
+        assert any("/reports/{report_id}" in message for message in messages)
+        assert len(messages) >= 2
+        assert all("private-" not in message for message in messages)
 
     def test_log_contains_status_code(self, client, caplog):
         """Log message includes the response status code."""
@@ -328,6 +341,23 @@ class TestRateLimitRedisFallback:
             response = client.get("/ping")
             assert response.status_code == 429
 
+    @pytest.mark.asyncio
+    async def test_fallback_is_bounded_and_shared_counts_resume_after_cooldown(self):
+        limiter = RateLimitMiddleware(app=None)
+        limiter._max_local_entries = 2
+        store = _get_fake_redis()
+        with patch("redis.asyncio.from_url", side_effect=[ConnectionError(), store]) as connect:
+            assert await limiter._get_redis() is None
+            assert await limiter._get_redis() is None
+            assert connect.call_count == 1
+            for key in ("old", "active", "new", "active"):
+                count, _ = limiter._local_hit(key, 60)
+            assert count == 2
+            assert len(limiter._local_counts) == 2
+            assert "old" not in limiter._local_counts
+            limiter._retry_redis_at = 0
+            assert await limiter._get_redis() is store
+
     def test_redis_unavailable_logs_warning(self, caplog):
         """When Redis is unavailable, a warning is logged."""
         app = _make_rate_limit_app(max_requests=1, window_seconds=60)
@@ -343,17 +373,36 @@ class TestRateLimitRedisFallback:
         warning_messages = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
         assert any("Redis unavailable" in msg for msg in warning_messages)
 
-    def test_redis_error_mid_request_allows_traffic(self):
-        """If Redis raises during INCR, request is allowed through."""
-        mock_redis = AsyncMock()
-        mock_redis.ping = AsyncMock(return_value=True)
-        mock_redis.incr = AsyncMock(side_effect=ConnectionError("Redis gone"))
+    def test_failed_increments_use_the_same_bounded_local_limit(self, caplog):
+        """A full shared store must not remove limits on every request."""
+        backend = Mock()
+        backend.ping = AsyncMock(return_value=True)
+        execute = AsyncMock(side_effect=ConnectionError("private-driver-text"))
+        backend.pipeline.return_value.execute = execute
+        with _patch_redis(backend):
+            client = TestClient(_make_rate_limit_app(max_requests=1, window_seconds=60))
+            assert client.get("/ping").status_code == 200
+            second = client.get("/ping")
+            assert second.status_code == 429
+            assert int(second.headers["Retry-After"]) > 0
+            assert client.get("/health").status_code != 429
+        execute.assert_awaited_once()
+        assert "private-driver-text" not in caplog.text
 
-        with patch("redis.asyncio.from_url", return_value=mock_redis):
-            app = _make_rate_limit_app(max_requests=1, window_seconds=60)
-            client = TestClient(app)
+    def test_ttl_lookup_error_does_not_undo_a_known_denial(self, caplog):
+        backend = Mock()
+        backend.ping = AsyncMock(return_value=True)
+        backend.pipeline.return_value.execute = AsyncMock(return_value=[2, False])
+        backend.ttl = AsyncMock(side_effect=ConnectionError("private-driver-text"))
+        with _patch_redis(backend):
+            client = TestClient(_make_rate_limit_app(max_requests=1, window_seconds=60))
             response = client.get("/ping")
-            assert response.status_code == 200
+            assert response.status_code == 429
+            assert response.headers["Retry-After"] == "60"
+        assert "private-driver-text" not in caplog.text
+        assert "testclient" not in " ".join(
+            r.message for r in caplog.records if r.name == "alchymine.api"
+        )
 
 
 class TestRateLimitSlidingWindow:
@@ -461,3 +510,141 @@ class TestRateLimitStuckKeys:
             client = TestClient(app)
             for _ in range(5):
                 assert client.get("/health").status_code == 200
+
+
+class TestRateLimitSessionBootstrap:
+    """Tests that GET /api/v1/auth/refresh/session gets its own bounded bucket
+    without relaxing login, waitlist, refresh, non-GET methods, or child paths.
+    """
+
+    @staticmethod
+    def _make_auth_surface_app():
+        app = FastAPI()
+        app.add_middleware(
+            RateLimitMiddleware,
+            max_requests=100,
+            window_seconds=60,
+            route_limits=DEFAULT_ROUTE_LIMITS,
+        )
+
+        @app.get("/api/v1/auth/refresh/session")
+        async def refresh_session_get():
+            return None
+
+        @app.post("/api/v1/auth/refresh/session")
+        async def refresh_session_post():
+            return {"ok": True}
+
+        @app.get("/api/v1/auth/refresh/session/extra")
+        async def refresh_session_child():
+            return {"ok": True}
+
+        @app.post("/api/v1/auth/refresh")
+        async def auth_refresh():
+            return {"ok": True}
+
+        @app.post("/api/v1/auth/login")
+        async def auth_login():
+            return {"ok": True}
+
+        @app.post("/api/v1/auth/waitlist")
+        async def auth_waitlist():
+            return {"ok": True}
+
+        return app
+
+    def test_exact_get_session_bucket_is_bounded_and_isolated_from_auth(self):
+        """60 GET /refresh/session requests succeed, 61st is 429, and /auth/login stays untouched."""
+        fake_redis = _get_fake_redis()
+        app = self._make_auth_surface_app()
+        limit, _ = DEFAULT_EXACT_ROUTE_LIMITS[("GET", "/api/v1/auth/refresh/session")]
+        assert limit == 60
+
+        with _patch_redis(fake_redis):
+            client = TestClient(app)
+            for i in range(limit):
+                resp = client.get("/api/v1/auth/refresh/session")
+                assert resp.status_code == 200, f"Bootstrap request {i + 1} failed"
+            assert client.get("/api/v1/auth/refresh/session").status_code == 429
+
+            # Exhausting session bootstrap must not eat into the 20/min /auth/ bucket.
+            for i in range(20):
+                resp = client.post("/api/v1/auth/login")
+                assert resp.status_code == 200, f"Login request {i + 1} failed"
+            assert client.post("/api/v1/auth/login").status_code == 429
+
+    def test_refresh_waitlist_post_and_child_paths_are_not_relaxed(self):
+        """POST /refresh, POST /waitlist, POST /refresh/session, and subpaths stay strict."""
+        limiter = RateLimitMiddleware(app=None, route_limits=DEFAULT_ROUTE_LIMITS)
+        assert limiter._resolve_limits("/api/v1/auth/refresh/session", "GET") == (60, 60)
+        assert limiter._resolve_limits("/api/v1/auth/refresh/session", "POST") == (20, 60)
+        assert limiter._resolve_limits("/api/v1/auth/refresh/session/extra", "GET") == (20, 60)
+        assert limiter._resolve_limits("/api/v1/auth/refresh", "POST") == (20, 60)
+        assert limiter._resolve_limits("/api/v1/auth/login", "POST") == (20, 60)
+        assert limiter._resolve_limits("/api/v1/auth/waitlist", "POST") == (6, 60)
+
+        for method, path, expected_limit in [
+            ("POST", "/api/v1/auth/waitlist", 6),
+            ("POST", "/api/v1/auth/refresh", 20),
+            ("POST", "/api/v1/auth/refresh/session", 20),
+            ("GET", "/api/v1/auth/refresh/session/extra", 20),
+        ]:
+            fake_redis = _get_fake_redis()
+            app = self._make_auth_surface_app()
+            with _patch_redis(fake_redis):
+                client = TestClient(app)
+                for i in range(expected_limit):
+                    resp = client.request(method, path)
+                    assert resp.status_code == 200, f"{method} {path} #{i + 1} failed"
+                assert client.request(method, path).status_code == 429
+
+    def test_local_fallback_also_isolates_session_bootstrap_bucket(self):
+        """In-process fallback applies the exact-read bucket separately from /auth/."""
+        app = self._make_auth_surface_app()
+        with patch("redis.asyncio.from_url", side_effect=ConnectionError("Redis down")):
+            client = TestClient(app)
+            for _ in range(60):
+                assert client.get("/api/v1/auth/refresh/session").status_code == 200
+            assert client.get("/api/v1/auth/refresh/session").status_code == 429
+            for _ in range(20):
+                assert client.post("/api/v1/auth/refresh").status_code == 200
+            assert client.post("/api/v1/auth/refresh").status_code == 429
+
+    def test_nginx_conf_isolates_exact_session_bootstrap_without_relaxing_auth(self):
+        """Nginx classifies exact /api/v1/auth/refresh/session separately while keeping /auth/ strict."""
+        from pathlib import Path
+
+        nginx_conf = (
+            Path(__file__).resolve().parent.parent.parent
+            / "infrastructure"
+            / "nginx"
+            / "nginx.conf"
+        ).read_text(encoding="utf-8")
+        assert "zone=auth_session:" in nginx_conf
+        assert "location = /api/v1/auth/refresh/session" in nginx_conf
+        assert "limit_req zone=auth_session" in nginx_conf
+        assert "limit_except GET OPTIONS" in nginx_conf
+        assert "location ^~ /api/v1/auth/" in nginx_conf
+        assert "location ^~ /api/" in nginx_conf
+        assert "$proxy_add_x_forwarded_for" not in nginx_conf
+        assert "limit_req zone=auth burst=10 nodelay;" in nginx_conf
+
+
+@pytest.mark.parametrize(
+    ("peer", "forwarded", "expected"),
+    [
+        ("172.18.0.3", "192.0.2.1, 198.51.100.8", "198.51.100.8"),
+        ("172.18.0.3", "2001:0db8::1", "2001:db8::1"),
+        ("172.18.0.3", "bad value", "172.18.0.3"),
+        ("172.18.0.3", "fe80::1%zone", "172.18.0.3"),
+        ("192.0.2.4", "198.51.100.1", "192.0.2.4"),
+    ],
+)
+def test_rate_limit_uses_only_the_validated_edge_peer(peer, forwarded, expected):
+    scope = {
+        "type": "http",
+        "client": (peer, 1234),
+        "headers": [(b"x-forwarded-for", forwarded.encode())],
+    }
+    limiter = RateLimitMiddleware(FastAPI())
+    assert limiter._get_client_ip(Request(scope)) == expected

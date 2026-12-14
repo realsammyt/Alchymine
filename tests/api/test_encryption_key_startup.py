@@ -61,6 +61,14 @@ def test_startup_succeeds_with_a_valid_key(configured_key) -> None:
         assert client.get("/health").status_code in (200, 503)
 
 
+def test_production_api_still_requires_email_delivery(configured_key, monkeypatch) -> None:
+    configured_key(Fernet.generate_key().decode())
+    monkeypatch.setattr(get_settings(), "environment", "production")
+    monkeypatch.setattr(get_settings(), "resend_api_key", " ")
+    with pytest.raises(RuntimeError, match="RESEND_API_KEY"), TestClient(app):
+        pytest.fail("Production must fail startup before serving a request")
+
+
 def test_no_request_is_served_when_the_key_is_missing(configured_key) -> None:
     """The gate runs before any route, so nothing answers on a bad boot."""
     configured_key(None)

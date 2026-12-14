@@ -457,56 +457,36 @@ class TestLedgerStatusLogging:
 class TestFailClosedOnLedgerWriteFailure:
     """Loud, and it fails the NEXT call — not the one already delivered."""
 
-    async def test_a_failed_insert_does_not_raise_into_the_caller(self, cost_meter_db) -> None:
-        from alchymine.api.deps import set_db_engine
-        from sqlalchemy.ext.asyncio import create_async_engine
-
-        broken = create_async_engine("postgresql+asyncpg://nobody@127.0.0.1:1/nothing")
-        set_db_engine(broken)
-        try:
+    async def test_a_failed_insert_does_not_raise_into_the_caller(
+        self, cost_meter_db, database_outage
+    ) -> None:
+        with database_outage:
             # Must not raise: the user has already read the reply.
             await record_usage(
                 meter=METER_LLM_CALLS, provider="anthropic", model=HAIKU, input_tokens=1000
             )
-        finally:
-            set_db_engine(cost_meter_db)
-            await broken.dispose()
 
-    async def test_a_failed_insert_marks_the_ledger_degraded(self, cost_meter_db) -> None:
-        from alchymine.api.deps import set_db_engine
-        from sqlalchemy.ext.asyncio import create_async_engine
-
-        broken = create_async_engine("postgresql+asyncpg://nobody@127.0.0.1:1/nothing")
-        set_db_engine(broken)
-        try:
+    async def test_a_failed_insert_marks_the_ledger_degraded(
+        self, cost_meter_db, database_outage
+    ) -> None:
+        with database_outage:
             await record_usage(
                 meter=METER_LLM_CALLS, provider="anthropic", model=HAIKU, input_tokens=1000
             )
             assert ledger_is_degraded() is True
-        finally:
-            set_db_engine(cost_meter_db)
-            await broken.dispose()
 
     async def test_a_failed_insert_logs_the_row_as_structured_json(
-        self, cost_meter_db, caplog: pytest.LogCaptureFixture
+        self, cost_meter_db, database_outage, caplog: pytest.LogCaptureFixture
     ) -> None:
         """The spend has to be reconstructible from logs."""
         import json
 
-        from alchymine.api.deps import set_db_engine
-        from sqlalchemy.ext.asyncio import create_async_engine
-
-        broken = create_async_engine("postgresql+asyncpg://nobody@127.0.0.1:1/nothing")
-        set_db_engine(broken)
-        try:
+        with database_outage:
             with caplog.at_level(logging.ERROR):
                 set_attribution(user_id="user-1", surface="chat")
                 await record_usage(
                     meter=METER_LLM_CALLS, provider="anthropic", model=HAIKU, input_tokens=1000
                 )
-        finally:
-            set_db_engine(cost_meter_db)
-            await broken.dispose()
 
         payloads = [
             message[message.index("row={") + len("row=") :]
@@ -519,19 +499,13 @@ class TestFailClosedOnLedgerWriteFailure:
         assert parsed["cost_micros"] == 1_000
         assert parsed["user_id"] == "user-1"
 
-    async def test_a_later_successful_write_clears_the_flag(self, cost_meter_db) -> None:
-        from alchymine.api.deps import set_db_engine
-        from sqlalchemy.ext.asyncio import create_async_engine
-
-        broken = create_async_engine("postgresql+asyncpg://nobody@127.0.0.1:1/nothing")
-        set_db_engine(broken)
-        try:
+    async def test_a_later_successful_write_clears_the_flag(
+        self, cost_meter_db, database_outage
+    ) -> None:
+        with database_outage:
             await record_usage(
                 meter=METER_LLM_CALLS, provider="anthropic", model=HAIKU, input_tokens=1000
             )
-        finally:
-            set_db_engine(cost_meter_db)
-            await broken.dispose()
 
         assert ledger_is_degraded() is True
 

@@ -20,24 +20,20 @@ row.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import Iterator
 
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
     AsyncSession,
     async_sessionmaker,
-    create_async_engine,
 )
 
 import alchymine.db.models  # noqa: F401 (registers the models with metadata)
 from alchymine.api.auth import get_current_user
-from alchymine.api.deps import get_db_session
 from alchymine.api.main import app
-from alchymine.db.base import Base
 from alchymine.db.models import EcologyState
 
 from .conftest import TEST_USER_ID
@@ -53,37 +49,9 @@ def _set_encryption_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ALCHYMINE_ENCRYPTION_KEY", Fernet.generate_key().decode())
 
 
-async def _create_tables(engine: AsyncEngine) -> None:
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-
 @pytest.fixture
-def session_factory() -> Iterator[async_sessionmaker[AsyncSession]]:
-    """An in-memory engine plus the factory the route override shares."""
-    engine = create_async_engine(
-        "sqlite+aiosqlite://", connect_args={"check_same_thread": False}, echo=False
-    )
-    loop = asyncio.new_event_loop()
-    loop.run_until_complete(_create_tables(engine))
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
-    async def _override_session() -> AsyncGenerator[AsyncSession, None]:
-        async with factory() as session:
-            try:
-                yield session
-                await session.commit()
-            except Exception:
-                await session.rollback()
-                raise
-
-    app.dependency_overrides[get_db_session] = _override_session
-    try:
-        yield factory
-    finally:
-        app.dependency_overrides.pop(get_db_session, None)
-        loop.run_until_complete(engine.dispose())
-        loop.close()
+def session_factory(api_sessions) -> async_sessionmaker[AsyncSession]:
+    return api_sessions
 
 
 @pytest.fixture

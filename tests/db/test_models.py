@@ -479,4 +479,4 @@ async def test_model_repr(session: AsyncSession) -> None:
     await session.flush()
 
     assert "IntakeData" in repr(intake)
-    assert "Repr Test" in repr(intake)
+    assert "Repr Test" not in repr(intake)

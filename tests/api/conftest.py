@@ -12,15 +12,13 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-
 from cryptography.fernet import Fernet
-from sqlalchemy.ext.asyncio import create_async_engine
 
 import alchymine.db.models  # noqa: F401 — register models with metadata
 from alchymine.api.auth import Account, get_current_account, get_current_user
 from alchymine.api.deps import set_db_engine
 from alchymine.api.main import app
-from alchymine.db.models import UsageCounter, UsageRecord
+from alchymine.db.base import get_async_engine, get_async_session_factory
 
 # The test user sub used across API tests.
 TEST_USER_ID = "user-1"
@@ -98,6 +96,12 @@ def _override_auth(request: pytest.FixtureRequest) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _offline_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Eager reports use the offline fallback even on a configured developer machine."""
+    monkeypatch.setenv("LLM_BACKEND", "none")
+
+
+@pytest.fixture(autouse=True)
 def _encryption_key(monkeypatch: pytest.MonkeyPatch) -> None:
     """Give every API test a usable key at rest.
 
@@ -115,8 +119,8 @@ def _encryption_key(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(scope="session")
-def _meter_loop():
-    """One event loop for every counters engine in the session.
+def api_db_loop():
+    """One event loop for test database setup and teardown.
 
     The engines themselves stay per-test (an in-memory SQLite database
     dies with its engine, and the app's own lifespan shutdown disposes
@@ -136,38 +140,22 @@ def _meter_loop():
 
 
 @pytest.fixture(autouse=True)
-def _readable_spend_meter(_meter_loop) -> None:
-    """Give the plan gate an empty, readable spend meter by default.
+def api_sessions(api_db_loop, init_sqlite_schema):
+    """Install a fresh SQLite database for requests, metering and test setup.
 
-    The four paid chokepoints now read a monthly spend counter through
-    the ``deps`` engine singleton, and that read FAILS CLOSED: an
-    unreachable counter is a 503, not a free pass. Without an engine the
-    singleton would build one from ``DATABASE_URL`` and try to reach a
-    real Postgres, so every route test would 503 on a database that is
-    not there.
-
-    Modules that stand up their own engine (``set_db_engine`` in their
-    own fixture) override this one for the duration of the test and
-    still get their own counters, because this runs first and theirs
-    runs second.
+    The plan gate reads counters through the deps singleton even when a test
+    overrides the request session. Give it an empty, readable store so it
+    cannot connect to a configured Postgres database. Tests that exercise
+    a different engine can still replace the singleton in a local fixture.
     """
-    engine = create_async_engine(
-        "sqlite+aiosqlite://",
-        connect_args={"check_same_thread": False},
-    )
-
-    async def _create() -> None:
-        async with engine.begin() as conn:
-            await conn.run_sync(UsageCounter.__table__.create)
-            await conn.run_sync(UsageRecord.__table__.create)
-
-    _meter_loop.run_until_complete(_create())
-    set_db_engine(engine)
+    engine = get_async_engine("sqlite+aiosqlite://")
     try:
-        yield
+        api_db_loop.run_until_complete(init_sqlite_schema(engine))
+        set_db_engine(engine)
+        yield get_async_session_factory(engine)
     finally:
         set_db_engine(None)
-        _meter_loop.run_until_complete(engine.dispose())
+        api_db_loop.run_until_complete(engine.dispose())
 
 
 @pytest.fixture(autouse=True)
@@ -190,18 +178,11 @@ def _reset_guardrails() -> None:
 def _reset_rate_limiter() -> None:
     """Clear the rate limiter's request history before every test.
 
-    The RateLimitMiddleware stores timestamps in ``_requests`` (a defaultdict).
-    Clearing it ensures each test starts with a fresh budget.
-
-    Also resets the per-user chat rate limiter introduced in #165.
+    Includes the independent per-user chat rate limiter.
     """
     from alchymine.api.routers.chat import reset_chat_rate_limit
 
     reset_chat_rate_limit()  # clear chat endpoint rate limiter
-
-    for middleware in app.user_middleware:
-        # middleware.cls is the class, middleware.kwargs holds init args
-        pass  # user_middleware is the config, not the instances
 
     # Walk the middleware stack to find the live RateLimitMiddleware instance.
     # In Starlette, app.middleware_stack is the composed ASGI app; the actual

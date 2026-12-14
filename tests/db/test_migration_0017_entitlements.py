@@ -20,45 +20,14 @@ a handler rather than a router, a handler and a migration on a live path.
 
 from __future__ import annotations
 
-import os
-
 import pytest
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import inspect, text
 from sqlalchemy.exc import IntegrityError
 
 
-def _alembic_config(async_url: str):
-    """Build an Alembic Config pointed at *async_url*."""
-    from alembic.config import Config
-
-    import alchymine
-
-    pkg_root = os.path.dirname(os.path.dirname(alchymine.__file__))
-    cfg = Config(os.path.join(pkg_root, "alembic.ini"))
-    cfg.set_main_option("sqlalchemy.url", async_url)
-    return cfg
-
-
 @pytest.fixture
-def db_at_0016(tmp_path, monkeypatch):
-    """A SQLite database migrated to 0016 — the state production is in today.
-
-    Yields ``(engine, cfg)`` so a test can seed rows at 0016 and then run the
-    0017 upgrade against them.
-    """
-    from alembic import command
-
-    db_path = tmp_path / "entitlements.db"
-    async_url = f"sqlite+aiosqlite:///{db_path}"
-    sync_url = f"sqlite:///{db_path}"
-    monkeypatch.setenv("DATABASE_URL", async_url)
-
-    cfg = _alembic_config(async_url)
-    command.upgrade(cfg, "0016")
-
-    engine = create_engine(sync_url)
-    yield engine, cfg
-    engine.dispose()
+def db_at_0016(migration_db):
+    return migration_db("0016")
 
 
 class TestDataMigration:

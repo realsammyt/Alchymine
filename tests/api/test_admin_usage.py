@@ -17,6 +17,7 @@ import asyncio
 import os
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import contextmanager
+from datetime import date
 from unittest.mock import patch
 
 import pytest
@@ -93,6 +94,49 @@ def _record(**overrides: object) -> UsageRecord:
     }
     row.update(overrides)
     return UsageRecord(**row)  # type: ignore[arg-type]
+
+
+def test_recent_costs_rank_whole_accounts_and_exclude_today(seeded_db):
+    async def check():
+        async with seeded_db() as db:
+            today = date(2025, 2, 1)
+            blank = await admin_module._recent_costs(db, today)
+            assert blank.active_accounts == blank.records == blank.days_with_records == 0
+            assert blank.median_micros is None and blank.p95_micros is None
+            # 20 accounts at 1..20 micro-dollars. The last costs 1 + 19.
+            for n in range(1, 21):
+                user_id = f"sample-{n}"
+                db.add(User(id=user_id))
+                db.add(
+                    _record(
+                        user_id=user_id, period_key="2025-01-04", cost_micros=n if n < 20 else 1
+                    )
+                )
+            db.add_all(
+                [
+                    _record(
+                        user_id="sample-20", period_key="2025-01-31", cost_micros=19, estimated=True
+                    ),
+                    _record(user_id=None, period_key="2025-01-31", cost_micros=10000),
+                    _record(user_id=USER_A, period_key="2025-02-01", cost_micros=50000),
+                    _record(user_id=USER_A, period_key="2025-01-03", cost_micros=50000),
+                ]
+            )
+            await db.commit()
+            result = await admin_module._recent_costs(db, today)
+            assert result.model_dump(mode="json") == {
+                "start_day": "2025-01-04",
+                "end_day": "2025-01-31",
+                "days_with_records": 2,
+                "active_accounts": 20,
+                "records": 22,
+                "estimated_records": 1,
+                "unattributed_micros": 10000,
+                "median_micros": 10,
+                "p95_micros": 19,
+            }
+
+    asyncio.run(check())
 
 
 @pytest.fixture(autouse=True)

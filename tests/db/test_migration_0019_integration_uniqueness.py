@@ -29,47 +29,16 @@ without a table rebuild.
 
 from __future__ import annotations
 
-import os
-
 import pytest
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import inspect, text
 from sqlalchemy.exc import IntegrityError
 
 INDEX_NAME = "uq_integration_entries_user_practice_log"
 
 
-def _alembic_config(async_url: str):
-    """Build an Alembic Config pointed at *async_url*."""
-    from alembic.config import Config
-
-    import alchymine
-
-    pkg_root = os.path.dirname(os.path.dirname(alchymine.__file__))
-    cfg = Config(os.path.join(pkg_root, "alembic.ini"))
-    cfg.set_main_option("sqlalchemy.url", async_url)
-    return cfg
-
-
 @pytest.fixture
-def db_at_0018(tmp_path, monkeypatch):
-    """A SQLite database migrated to 0018, the state before this change.
-
-    Yields ``(engine, cfg)`` so a test can seed rows, run the 0019
-    upgrade against them and inspect what happened.
-    """
-    from alembic import command
-
-    db_path = tmp_path / "integration_uniqueness.db"
-    async_url = f"sqlite+aiosqlite:///{db_path}"
-    sync_url = f"sqlite:///{db_path}"
-    monkeypatch.setenv("DATABASE_URL", async_url)
-
-    cfg = _alembic_config(async_url)
-    command.upgrade(cfg, "0018")
-
-    engine = create_engine(sync_url)
-    yield engine, cfg
-    engine.dispose()
+def db_at_0018(migration_db):
+    return migration_db("0018")
 
 
 @pytest.fixture
@@ -110,16 +79,20 @@ def _insert_entry(engine, entry_id: str, user_id: str, log_id: str | None) -> No
 
 
 class TestRevisionChain:
-    """0019 has to be the single head, following 0018."""
+    """0019 follows 0018 on a single head."""
 
-    def test_0019_is_the_only_head(self):
-        """Two heads is a merge conflict that only shows up on deploy."""
-        from alembic.script import ScriptDirectory
+    def test_0019_is_on_the_single_head(self, migration_scripts):
+        """Two heads is a merge conflict that only shows up on deploy.
 
-        script = ScriptDirectory.from_config(_alembic_config("sqlite://"))
+        Checks 0019 is an ancestor of the head rather than the head
+        itself, so a later revision does not need to edit this test.
+        """
+        script = migration_scripts
 
         heads = list(script.get_heads())
-        assert heads == ["0019"], f"expected a single head 0019, got {heads}"
+        assert len(heads) == 1, f"expected a single head, got {heads}"
+        chain = {revision.revision for revision in script.walk_revisions("base", heads[0])}
+        assert "0019" in chain, f"0019 is not on the path to {heads[0]}"
         assert script.get_revision("0019").down_revision == "0018"
 
 

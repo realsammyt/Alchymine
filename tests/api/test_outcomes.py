@@ -9,23 +9,12 @@ Covers:
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import AsyncGenerator
-
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
 
 import alchymine.db.models  # noqa: F401
-from alchymine.api.deps import get_db_session
 from alchymine.api.main import app
-from alchymine.db.base import Base
 from alchymine.outcomes.tracker import _activity_log, _milestones, get_outcome_tracker
 
 
@@ -36,41 +25,9 @@ def _set_encryption_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ALCHYMINE_ENCRYPTION_KEY", key)
 
 
-async def _create_tables(engine: AsyncEngine) -> None:
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-
 @pytest.fixture
 def client() -> TestClient:
-    """Provide a TestClient wired to an in-memory SQLite engine."""
-    engine = create_async_engine(
-        "sqlite+aiosqlite://",
-        connect_args={"check_same_thread": False},
-        echo=False,
-    )
-
-    loop = asyncio.new_event_loop()
-    loop.run_until_complete(_create_tables(engine))
-
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
-    async def _override_get_db_session() -> AsyncGenerator[AsyncSession, None]:
-        async with factory() as session:
-            try:
-                yield session
-                await session.commit()
-            except Exception:
-                await session.rollback()
-                raise
-
-    app.dependency_overrides[get_db_session] = _override_get_db_session
-    tc = TestClient(app)
-    yield tc
-    app.dependency_overrides.pop(get_db_session, None)
-
-    loop.run_until_complete(engine.dispose())
-    loop.close()
+    return TestClient(app)
 
 
 @pytest.fixture(autouse=True)

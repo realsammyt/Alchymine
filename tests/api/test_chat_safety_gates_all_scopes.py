@@ -37,10 +37,8 @@ from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
     AsyncSession,
     async_sessionmaker,
-    create_async_engine,
 )
 
 import alchymine.db.models  # noqa: F401 — register models with metadata
@@ -52,10 +50,8 @@ from alchymine.agents.quality.ethics_check import (
     check_text,
 )
 from alchymine.api.auth import get_current_account
-from alchymine.api.deps import get_db_session, set_db_engine
 from alchymine.api.main import app
 from alchymine.api.routers import chat as chat_router
-from alchymine.db.base import Base
 from alchymine.db.models import ChatMessage, UsageRecord
 
 from .conftest import TEST_USER_ID
@@ -106,11 +102,6 @@ def _set_encryption_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ALCHYMINE_ENCRYPTION_KEY", Fernet.generate_key().decode())
 
 
-async def _create_tables(engine: AsyncEngine) -> None:
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-
 class _Env:
     """A TestClient plus the pieces a test inspects afterwards."""
 
@@ -149,36 +140,9 @@ class _Env:
 
 
 @pytest.fixture
-def env() -> Iterator[_Env]:
-    """One in-memory database serving both the app and the ledger."""
-    engine = create_async_engine(
-        "sqlite+aiosqlite://",
-        connect_args={"check_same_thread": False},
-        echo=False,
-    )
-    loop = asyncio.new_event_loop()
-    loop.run_until_complete(_create_tables(engine))
-
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
-    async def _override_session() -> AsyncGenerator[AsyncSession, None]:
-        async with factory() as session:
-            try:
-                yield session
-                await session.commit()
-            except Exception:
-                await session.rollback()
-                raise
-
-    app.dependency_overrides[get_db_session] = _override_session
-    set_db_engine(engine)
-    try:
-        yield _Env(TestClient(app), factory, loop)
-    finally:
-        app.dependency_overrides.pop(get_db_session, None)
-        set_db_engine(None)
-        loop.run_until_complete(engine.dispose())
-        loop.close()
+def env(api_sessions, api_db_loop) -> _Env:
+    # Both the route and the ledger use this test's isolated database.
+    return _Env(TestClient(app), api_sessions, api_db_loop)
 
 
 class _RecordingClient:

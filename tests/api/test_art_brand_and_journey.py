@@ -9,22 +9,15 @@ Extends the generative art API test suite with coverage for:
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-import alchymine.db.models  # noqa: F401 — register models with metadata
 from alchymine.api.auth import get_current_account, get_current_user
-from tests.api.conftest import override_account
-from alchymine.api.deps import get_db_session, set_db_engine
 from alchymine.api.main import app
 from alchymine.api.routers.generative_art import _gemini_dependency
-from alchymine.db.base import Base
 from alchymine.db.models import IdentityProfile, User
 from alchymine.llm.art_prompts import (
     build_brand_logo_prompt,
@@ -32,6 +25,7 @@ from alchymine.llm.art_prompts import (
     derive_brand_palette,
 )
 from alchymine.llm.gemini import GeminiImageResult
+from tests.api.conftest import override_account
 
 TEST_USER_ID = "user-brand-1"
 
@@ -39,60 +33,24 @@ TEST_USER_ID = "user-brand-1"
 # ── DB fixtures ──────────────────────────────────────────────────────
 
 
-def _build_engine():
-    return create_async_engine(
-        "sqlite+aiosqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        echo=False,
-    )
-
-
-async def _init_schema(engine) -> None:
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-
-def _make_session_factory(engine):
-    return async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
-
-def _seed_users(factory) -> None:
-    async def _create() -> None:
-        async with factory() as session:
-            session.add(
-                User(
-                    id=TEST_USER_ID,
-                    email="brand-test@example.com",
-                    is_active=True,
-                )
+async def _seed_users(api_sessions) -> None:
+    async with api_sessions() as session:
+        session.add(
+            User(
+                id=TEST_USER_ID,
+                email="brand-test@example.com",
+                is_active=True,
             )
-            session.add(
-                IdentityProfile(
-                    user_id=TEST_USER_ID,
-                    archetype={"primary": "creator"},
-                    astrology={"sun_sign": "Leo"},
-                    numerology={"life_path": 3},
-                )
+        )
+        session.add(
+            IdentityProfile(
+                user_id=TEST_USER_ID,
+                archetype={"primary": "creator"},
+                astrology={"sun_sign": "Leo"},
+                numerology={"life_path": 3},
             )
-            await session.commit()
-
-    asyncio.run(_create())
-
-
-@pytest.fixture
-def _db_factory():
-    engine = _build_engine()
-    loop = asyncio.new_event_loop()
-    loop.run_until_complete(_init_schema(engine))
-    loop.close()
-    factory = _make_session_factory(engine)
-    _seed_users(factory)
-    # The brand logo route charges the per-user daily art allowance, and
-    # that meter opens its own session from the deps singleton. It has to
-    # land in the same database as the route's session or it fails closed.
-    set_db_engine(engine)
-    yield factory
-    set_db_engine(None)
+        )
+        await session.commit()
 
 
 # ── Fake GeminiClient ────────────────────────────────────────────────
@@ -125,22 +83,13 @@ class _FakeGemini:
 
 
 @pytest.fixture
-def client(_db_factory, tmp_path) -> TestClient:
-    factory = _db_factory
-
-    async def _override_db() -> AsyncGenerator[AsyncSession, None]:
-        async with factory() as session:
-            try:
-                yield session
-                await session.commit()
-            except Exception:
-                await session.rollback()
-                raise
+def client(tmp_path, api_sessions, api_db_loop) -> TestClient:
+    # The request and the daily art meter use the same per-test engine.
+    api_db_loop.run_until_complete(_seed_users(api_sessions))
 
     async def _override_user() -> dict:
         return {"sub": TEST_USER_ID, "email": "brand-test@example.com"}
 
-    app.dependency_overrides[get_db_session] = _override_db
     app.dependency_overrides[get_current_user] = _override_user
     override_account(TEST_USER_ID)
 
@@ -151,7 +100,6 @@ def client(_db_factory, tmp_path) -> TestClient:
         tc = TestClient(app)
         yield tc
 
-    app.dependency_overrides.pop(get_db_session, None)
     app.dependency_overrides.pop(get_current_user, None)
     app.dependency_overrides.pop(get_current_account, None)
     app.dependency_overrides.pop(_gemini_dependency, None)

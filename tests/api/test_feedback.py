@@ -3,110 +3,46 @@
 Covers public submission (POST /api/v1/feedback) and admin management
 endpoints (GET /api/v1/admin/feedback, PATCH /api/v1/admin/feedback/{id}).
 
-Uses an in-memory SQLite database and overrides both ``get_db_session`` and
-``get_current_admin`` so no external services are needed.
+Uses the shared per-test SQLite fixture with real session handling. Only
+admin requests that need a signed-in user override ``get_current_admin``.
 
 Email notification is patched to a no-op to prevent real SMTP calls.
 """
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import AsyncGenerator
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-import alchymine.db.models  # noqa: F401 — ensure all models are registered
 from alchymine.api.auth import get_current_admin
-from alchymine.api.deps import get_db_session
 from alchymine.api.main import app
-from alchymine.db.base import Base
 from alchymine.db.models import User
 
 # ── Helpers ────────────────────────────────────────────────────────────────
 
 
-def _build_engine():
-    return create_async_engine(
-        "sqlite+aiosqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        echo=False,
-    )
-
-
-async def _init_schema(engine) -> None:
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-
-def _make_session_factory(engine):
-    return async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
-
-def _make_admin_user(session_factory) -> User:
+async def _make_admin_user(api_sessions) -> User:
     """Insert a real admin User row into the test DB."""
-
-    async def _create() -> User:
-        async with session_factory() as session:
-            user = User(
-                id="admin-test-1",
-                email="admin@feedback.test",
-                is_admin=True,
-                is_active=True,
-            )
-            session.add(user)
-            await session.commit()
-            await session.refresh(user)
-            return user
-
-    return asyncio.run(_create())
-
-
-# ── Fixtures ───────────────────────────────────────────────────────────────
+    async with api_sessions() as session:
+        user = User(
+            id="admin-test-1",
+            email="admin@feedback.test",
+            is_admin=True,
+            is_active=True,
+        )
+        session.add(user)
+        await session.commit()
+        await session.refresh(user)
+        return user
 
 
 @pytest.fixture
-def _db_session_factory():
-    """Create an in-memory SQLite engine, seed the schema, and yield the factory."""
-    engine = _build_engine()
-    loop = asyncio.new_event_loop()
-    loop.run_until_complete(_init_schema(engine))
-    loop.close()
-
-    factory = _make_session_factory(engine)
-    return factory, engine
-
-
-@pytest.fixture
-def client(_db_session_factory) -> TestClient:
-    """TestClient with get_db_session overridden to use an in-memory SQLite DB.
-
-    get_current_admin is also overridden to return a real admin User row so
-    admin endpoints work without JWT validation.
-    """
-    factory, engine = _db_session_factory
-    admin_user = _make_admin_user(factory)
-
-    async def _override_db() -> AsyncGenerator[AsyncSession, None]:
-        async with factory() as session:
-            try:
-                yield session
-                await session.commit()
-            except Exception:
-                await session.rollback()
-                raise
-
-    app.dependency_overrides[get_db_session] = _override_db
-    app.dependency_overrides[get_current_admin] = lambda: admin_user
-
-    tc = TestClient(app)
-    yield tc
-
-    app.dependency_overrides.pop(get_db_session, None)
-    app.dependency_overrides.pop(get_current_admin, None)
+def client(api_sessions, api_db_loop, monkeypatch) -> TestClient:
+    admin_user = api_db_loop.run_until_complete(_make_admin_user(api_sessions))
+    monkeypatch.setitem(app.dependency_overrides, get_current_admin, lambda: admin_user)
+    return TestClient(app)
 
 
 # ── POST /api/v1/feedback ──────────────────────────────────────────────────
@@ -133,6 +69,15 @@ class TestSubmitFeedback:
         assert "id" in data
         assert "created_at" in data
         assert "updated_at" in data
+
+    def test_private_validation_failure(self, client: TestClient) -> None:
+        response = client.post(
+            "/api/v1/feedback",
+            json={"email": "private-address@", "message": "private"},
+        )
+        assert response.status_code == 422
+        assert "private" not in response.text
+        assert response.headers["cache-control"] == "no-store"
 
     def test_submit_feedback_with_email(self, client: TestClient) -> None:
         """Submission with optional email should persist and return the email."""
@@ -265,36 +210,14 @@ class TestAdminPatchFeedback:
 class TestAdminAuthGuards:
     """Admin endpoints must reject unauthenticated callers."""
 
-    def test_admin_list_requires_auth(self, _db_session_factory) -> None:
+    def test_admin_list_requires_auth(self) -> None:
         """GET /admin/feedback without auth should return 401."""
-        factory, engine = _db_session_factory
+        tc = TestClient(app, raise_server_exceptions=False)
+        response = tc.get("/api/v1/admin/feedback")
+        assert response.status_code in (401, 403)
 
-        async def _override_db() -> AsyncGenerator[AsyncSession, None]:
-            async with factory() as session:
-                yield session
-
-        app.dependency_overrides[get_db_session] = _override_db
-        app.dependency_overrides.pop(get_current_admin, None)
-        try:
-            tc = TestClient(app, raise_server_exceptions=False)
-            response = tc.get("/api/v1/admin/feedback")
-            assert response.status_code in (401, 403)
-        finally:
-            app.dependency_overrides.pop(get_db_session, None)
-
-    def test_admin_patch_requires_auth(self, _db_session_factory) -> None:
+    def test_admin_patch_requires_auth(self) -> None:
         """PATCH /admin/feedback/{id} without auth should return 401."""
-        factory, engine = _db_session_factory
-
-        async def _override_db() -> AsyncGenerator[AsyncSession, None]:
-            async with factory() as session:
-                yield session
-
-        app.dependency_overrides[get_db_session] = _override_db
-        app.dependency_overrides.pop(get_current_admin, None)
-        try:
-            tc = TestClient(app, raise_server_exceptions=False)
-            response = tc.patch("/api/v1/admin/feedback/1", json={"status": "reviewed"})
-            assert response.status_code in (401, 403)
-        finally:
-            app.dependency_overrides.pop(get_db_session, None)
+        tc = TestClient(app, raise_server_exceptions=False)
+        response = tc.patch("/api/v1/admin/feedback/1", json={"status": "reviewed"})
+        assert response.status_code in (401, 403)

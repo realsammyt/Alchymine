@@ -22,23 +22,18 @@ Route                            entitlement  allowance
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 import alchymine.db.models  # noqa: F401 — register models with metadata
 from alchymine.api.auth import Account, get_current_account
-from alchymine.api.deps import get_db_session, set_db_engine
 from alchymine.api.main import app
 from alchymine.api.routers.generative_art import _gemini_dependency
 from alchymine.config import get_settings
-from alchymine.db.base import Base
 from alchymine.db.models import Report, User
 from alchymine.db.usage_counters import (
     METER_SPEND_MICROS_MONTHLY,
@@ -166,40 +161,20 @@ class _Env:
 
 
 @pytest.fixture
-def env(tmp_path):
-    engine = create_async_engine(
-        "sqlite+aiosqlite://",
-        connect_args={"check_same_thread": False},
-    )
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    loop = asyncio.new_event_loop()
-
+def env(tmp_path, api_sessions, api_db_loop):
     async def _setup() -> None:
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-        async with factory() as session:
+        async with api_sessions() as session:
             session.add(User(id=OWNER_ID, email="owner@example.com", is_active=True))
             session.add(User(id=STRANGER_ID, email="stranger@example.com", is_active=True))
             await session.commit()
 
-    loop.run_until_complete(_setup())
-
-    async def _override_session() -> AsyncGenerator[AsyncSession, None]:
-        async with factory() as session:
-            try:
-                yield session
-                await session.commit()
-            except Exception:
-                await session.rollback()
-                raise
+    api_db_loop.run_until_complete(_setup())
 
     gemini = MagicMock()
     gemini.is_available = True
     gemini.generate_image = AsyncMock(side_effect=lambda _prompt: _image())
 
-    app.dependency_overrides[get_db_session] = _override_session
     app.dependency_overrides[_gemini_dependency] = lambda: gemini
-    set_db_engine(engine)
 
     # The report route dispatches a Celery task. Under CELERY_ALWAYS_EAGER
     # that would run the whole pipeline inline, which is not what any test
@@ -208,18 +183,14 @@ def env(tmp_path):
         patch("alchymine.api.routers.reports.generate_report_task"),
         patch("alchymine.llm.art_storage.get_art_cache_root", return_value=tmp_path),
     ):
-        environment = _Env(TestClient(app), factory, loop)
+        environment = _Env(TestClient(app), api_sessions, api_db_loop)
         environment.gemini = gemini
         environment.as_plan("beta")
         try:
             yield environment
         finally:
-            app.dependency_overrides.pop(get_db_session, None)
             app.dependency_overrides.pop(_gemini_dependency, None)
             app.dependency_overrides.pop(get_current_account, None)
-            set_db_engine(None)
-            loop.run_until_complete(engine.dispose())
-            loop.close()
 
 
 # ── The four chokepoints ─────────────────────────────────────────────

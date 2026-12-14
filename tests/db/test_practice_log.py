@@ -14,8 +14,8 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import event, select, text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from alchymine.db import repository
 from alchymine.db.models import (
@@ -366,6 +366,148 @@ async def test_get_practice_log_entry_hides_another_users_row(session: AsyncSess
     assert await repository.get_practice_log_entry(session, row.id, owner.id) is not None
     # Another user's id yields None, indistinguishable from a missing row.
     assert await repository.get_practice_log_entry(session, row.id, other.id) is None
+
+
+# ─── Integration answered flags (#325) ──────────────────────────────────
+
+
+async def _completion(session: AsyncSession, user_id: str) -> str:
+    row = await repository.create_practice_log_entry(
+        session,
+        user_id=user_id,
+        pack_id="alchymine-foundations",
+        practice_slug="find-the-floor",
+        primary_purpose="steadiness",
+        purposes=["steadiness"],
+        category="somatic",
+        day_key="2026-08-14",
+        occurred_at=_at(14),
+    )
+    return row.id
+
+
+async def _integrate(
+    session: AsyncSession,
+    user_id: str,
+    log_id: str,
+    *,
+    capacity_delta: int | None = None,
+    note: str | None = None,
+) -> None:
+    await repository.upsert_integration_entry(
+        session,
+        user_id=user_id,
+        practice_log_id=log_id,
+        purpose="steadiness",
+        capacity_delta=capacity_delta,
+        note=note,
+    )
+
+
+@pytest.mark.asyncio
+async def test_integration_flags_report_each_completion_separately(
+    session: AsyncSession,
+) -> None:
+    """Every partial shape, one completion each, and none bleeds into another."""
+    user = await _user(session)
+    untouched = await _completion(session, user.id)
+    note_only = await _completion(session, user.id)
+    capacity_only = await _completion(session, user.id)
+    empty_save = await _completion(session, user.id)
+    both = await _completion(session, user.id)
+
+    await _integrate(session, user.id, note_only, note="Settling, mostly.")
+    await _integrate(session, user.id, capacity_only, capacity_delta=0)
+    await _integrate(session, user.id, empty_save)
+    await _integrate(session, user.id, both, note="Settling.")
+    await _integrate(session, user.id, both, capacity_delta=1)
+
+    flags = await repository.list_integration_answered_flags(
+        session, user.id, [untouched, note_only, capacity_only, empty_save, both]
+    )
+
+    answered = {log_id: (row.capacity_answered, row.note_answered) for log_id, row in flags.items()}
+    # Zero counts as an answer: "about the same" is a reading, not an absence.
+    assert answered == {
+        note_only: (False, True),
+        capacity_only: (True, False),
+        empty_save: (False, False),
+        both: (True, True),
+    }
+
+
+@pytest.mark.asyncio
+async def test_integration_flags_carry_no_user_text(session: AsyncSession) -> None:
+    user = await _user(session)
+    log_id = await _completion(session, user.id)
+    await _integrate(session, user.id, log_id, note="Private words.", capacity_delta=2)
+
+    flags = await repository.list_integration_answered_flags(session, user.id, [log_id])
+
+    row = flags[log_id]
+    assert set(row._fields) == {
+        "practice_log_id",
+        "capacity_answered",
+        "note_answered",
+        "self_check_saved",
+        "reading_saved",
+    }
+    assert "Private words." not in repr(tuple(row))
+
+
+@pytest.mark.asyncio
+async def test_integration_flags_are_owner_bound(session: AsyncSession) -> None:
+    """A foreign row against the owner's completion is not the owner's answer."""
+    owner = await _user(session)
+    other = await _user(session)
+    log_id = await _completion(session, owner.id)
+    # The route refuses this (404); written directly to prove the read
+    # does not lean on that check.
+    session.add(
+        IntegrationEntry(
+            user_id=other.id,
+            practice_log_id=log_id,
+            purpose="steadiness",
+            capacity_delta=1,
+            note="Not the owner's.",
+        )
+    )
+    await session.flush()
+
+    assert await repository.list_integration_answered_flags(session, owner.id, [log_id]) == {}
+
+    await _integrate(session, owner.id, log_id, capacity_delta=0)
+    # The other user asking about the owner's id sees only their own row.
+    theirs = await repository.list_integration_answered_flags(session, other.id, [log_id])
+    assert (theirs[log_id].capacity_answered, theirs[log_id].note_answered) == (True, True)
+    mine = await repository.list_integration_answered_flags(session, owner.id, [log_id])
+    assert (mine[log_id].capacity_answered, mine[log_id].note_answered) == (True, False)
+
+
+@pytest.mark.asyncio
+async def test_integration_flags_are_one_query_for_a_page(
+    session: AsyncSession, engine: AsyncEngine
+) -> None:
+    user = await _user(session)
+    ids = [await _completion(session, user.id) for _ in range(5)]
+    for log_id in ids:
+        await _integrate(session, user.id, log_id, capacity_delta=1)
+
+    statements: list[str] = []
+
+    def _count(conn: object, cursor: object, statement: str, *args: object) -> None:
+        statements.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _count)
+    try:
+        flags = await repository.list_integration_answered_flags(session, user.id, ids)
+        nothing = await repository.list_integration_answered_flags(session, user.id, [])
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", _count)
+
+    assert set(flags) == set(ids)
+    assert nothing == {}
+    assert len(statements) == 1
 
 
 # ─── Ecology state ──────────────────────────────────────────────────────
