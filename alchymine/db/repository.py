@@ -35,14 +35,16 @@ Functions — Journal Entries
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, time
-from typing import Any
+from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from sqlalchemy import Select, and_, func, or_, select
+from sqlalchemy import Select, and_, delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import load_only, selectinload
+from sqlalchemy.orm.exc import StaleDataError
 
 from alchymine.db.models import (
     ChatMessage,
@@ -94,44 +96,88 @@ def _eager_options() -> list:
 # ─── CREATE ─────────────────────────────────────────────────────────────
 
 
-async def _ensure_user_row(session: AsyncSession, user_id: str | None) -> tuple[User, bool]:
-    """Return the users row for *user_id*, inserting it when absent.
+def _user_insert_ignore_stmt(dialect_name: str, user_id: str) -> Any:
+    """Build a dialect-aware ``INSERT ... ON CONFLICT DO NOTHING RETURNING id`` for ``users``."""
+    insert_fn = pg_insert if dialect_name == "postgresql" else sqlite_insert
+    return (
+        insert_fn(User)
+        .values(id=user_id)
+        .on_conflict_do_nothing(index_elements=["id"])
+        .returning(User.id)
+    )
 
-    The second element is ``True`` when this call created the row.  A
-    registered account always has one already — ``/auth/register`` writes
-    it and the JWT ``sub`` IS its primary key — so for those callers this
-    is a plain read.
+
+def _intake_upsert_stmt(
+    dialect_name: str,
+    user_id: str,
+    intake_values: dict[str, Any],
+) -> Any:
+    """Build a dialect-aware ``INSERT ... ON CONFLICT (user_id) DO UPDATE`` for ``intake_data``.
+
+    ``values(...)`` binds through column TypeDecorators (including
+    ``EncryptedString``), and ``EXCLUDED`` reuses those bound values on conflict
+    so the full intake payload overwrites atomically without double-encrypting.
+    """
+    insert_fn = pg_insert if dialect_name == "postgresql" else sqlite_insert
+    stmt = insert_fn(IntakeData).values(user_id=user_id, **intake_values)
+    return stmt.on_conflict_do_update(
+        index_elements=["user_id"],
+        set_={key: stmt.excluded[key] for key in intake_values},
+    )
+
+
+async def _ensure_user_row(
+    session: AsyncSession,
+    user_id: str | None,
+    *,
+    allow_create_user: bool = True,
+) -> tuple[User, bool]:
+    """Return the users row for *user_id*, optionally inserting it when absent.
+
+    The second element is ``True`` only when this call actually inserted the
+    ``users`` row.  A registered account always has one already —
+    ``/auth/register`` writes it and the JWT ``sub`` IS its primary key — so
+    for those callers this is a plain read.
+
+    When *allow_create_user* is ``False``, a missing ``users`` row raises
+    :class:`LookupError` instead of inserting a bare row, preventing a
+    concurrent ``DELETE`` vs ``POST`` race from resurrecting a deleted account
+    after token validation (#319).
     """
     if user_id is None:
+        if not allow_create_user:
+            raise ValueError("user_id is required when allow_create_user is False")
         user = User()
         session.add(user)
         await session.flush()  # generate user.id
         return user, True
 
-    found = await session.execute(select(User).where(User.id == user_id))
+    found = await session.execute(
+        select(User).where(User.id == user_id).execution_options(populate_existing=True)
+    )
     existing = found.scalar_one_or_none()
     if existing is not None:
         return existing, False
 
-    # INSERT ... ON CONFLICT DO NOTHING rather than a bare INSERT: two
-    # concurrent first-time writes would otherwise race between the SELECT
-    # above and this statement, and the loser would hit the same users_pkey
-    # violation this function exists to remove (#314).
-    dialect_name = session.bind.dialect.name  # type: ignore[union-attr]
-    insert_stmt: Any
-    if dialect_name == "postgresql":
-        insert_stmt = (
-            pg_insert(User).values(id=user_id).on_conflict_do_nothing(index_elements=["id"])
-        )
-    else:
-        insert_stmt = (
-            sqlite_insert(User).values(id=user_id).on_conflict_do_nothing(index_elements=["id"])
-        )
-    await session.execute(insert_stmt)
+    if not allow_create_user:
+        raise LookupError(f"No user with id {user_id!r}")
+
+    # INSERT ... ON CONFLICT DO NOTHING RETURNING id rather than a bare INSERT:
+    # two concurrent first-time writes would otherwise race between the SELECT
+    # above and this statement (#314), and without RETURNING the losing racer
+    # would falsely report created=True (#318).
+    dialect_name = session.get_bind().dialect.name
+    insert_result = await session.execute(_user_insert_ignore_stmt(dialect_name, user_id))
+    created = insert_result.scalar_one_or_none() is not None
     await session.flush()
 
-    inserted = await session.execute(select(User).where(User.id == user_id))
-    return inserted.scalar_one(), True
+    inserted = await session.execute(
+        select(User).where(User.id == user_id).execution_options(populate_existing=True)
+    )
+    user_row = inserted.scalar_one_or_none()
+    if user_row is None:
+        raise LookupError(f"No user with id {user_id!r}")
+    return user_row, created
 
 
 async def create_or_update_profile(
@@ -147,13 +193,20 @@ async def create_or_update_profile(
     family_structure: str | None = None,
     intentions: list[str] | None = None,
     user_id: str | None = None,
+    allow_create_user: bool = True,
 ) -> tuple[User, bool]:
-    """Write the intake profile for *user_id*, creating the user if needed.
+    """Write the intake profile for *user_id*, optionally creating the user.
 
     Returns ``(user, created)`` where *user* has all layer relationships
-    loaded and *created* says whether the users row was inserted by this
+    loaded and *created* says whether the ``users`` row was inserted by this
     call.  When ``user_id`` is provided it is used as the primary key
     (e.g. to tie the profile to the authenticated user's JWT sub).
+
+    Set ``allow_create_user=False`` when the caller must already own a
+    ``users`` row (such as ``POST /api/v1/profile`` after ``get_current_user``)
+    so a concurrent account deletion raises :class:`LookupError` instead of
+    resurrecting a bare ``users`` row (#319).  Direct repository callers keep
+    the default ``allow_create_user=True`` bootstrap behavior.
 
     The arguments are the whole intake payload, so an existing intake row
     is overwritten field for field: anything not supplied is set back to
@@ -163,7 +216,11 @@ async def create_or_update_profile(
     password_hash, plan, invite_code_used, created_at) and the other
     profile layers are left exactly as they were.
     """
-    user, created = await _ensure_user_row(session, user_id)
+    user, created = await _ensure_user_row(
+        session,
+        user_id,
+        allow_create_user=allow_create_user,
+    )
     resolved_user_id = user.id
 
     intake_values: dict[str, Any] = {
@@ -180,23 +237,45 @@ async def create_or_update_profile(
     }
 
     found_intake = await session.execute(
-        select(IntakeData).where(IntakeData.user_id == resolved_user_id)
+        select(IntakeData)
+        .where(IntakeData.user_id == resolved_user_id)
+        .execution_options(populate_existing=True)
     )
     intake = found_intake.scalar_one_or_none()
-    if intake is None:
-        session.add(IntakeData(user_id=resolved_user_id, **intake_values))
-    else:
-        # Assign through the ORM so the EncryptedString columns keep going
-        # through their type decorator.
-        for key, value in intake_values.items():
-            setattr(intake, key, value)
-    await session.flush()
+    try:
+        async with session.begin_nested():
+            if intake is None:
+                # Dialect-aware upsert handles concurrent first-time intake
+                # submissions from the same account without hitting an unhandled
+                # IntegrityError on intake_data.user_id (#318).
+                dialect_name = session.get_bind().dialect.name
+                await session.execute(
+                    _intake_upsert_stmt(dialect_name, resolved_user_id, intake_values)
+                )
+            else:
+                # Assign through the ORM so the EncryptedString columns keep going
+                # through their type decorator.
+                for key, value in intake_values.items():
+                    setattr(intake, key, value)
+            await session.flush()
 
-    # Expire the cached User so the reload below sees the fresh layers.
-    session.expire(user)
-    refreshed = await get_profile(session, resolved_user_id)
-    if refreshed is None:  # pragma: no cover — the row was just flushed
-        raise ValueError(f"Profile not found after write for user_id={resolved_user_id!r}")
+            # Expire the cached User (and intake if loaded) so the reload below
+            # sees the fresh layers written above (including via Core upsert).
+            session.expire(user)
+            if intake is not None:
+                session.expire(intake)
+            refreshed = await get_profile(session, resolved_user_id)
+            if refreshed is None:
+                raise LookupError(f"No user with id {resolved_user_id!r}")
+    except (IntegrityError, StaleDataError):
+        # If the user row vanished concurrently between _ensure_user_row and
+        # the intake write (FK violation on insert or stale update on cascade),
+        # report LookupError rather than leaking a 500 or resurrecting it (#319).
+        still_present = await session.execute(select(User.id).where(User.id == resolved_user_id))
+        if still_present.scalar_one_or_none() is None:
+            raise LookupError(f"No user with id {resolved_user_id!r}") from None
+        raise
+
     return refreshed, created
 
 
@@ -371,9 +450,12 @@ async def delete_profile(session: AsyncSession, user_id: str) -> bool:
 
     Returns ``True`` if a user was deleted, ``False`` if not found.
     """
-    user = await get_profile(session, user_id)
+    # Serialize against report creation. The legacy FK sets the owner to
+    # NULL, which alone would retain the person's intake, report and PDF.
+    user = await session.scalar(select(User).where(User.id == user_id).with_for_update())
     if user is None:
         return False
+    await session.execute(delete(Report).where(_report_ownership_filter(user_id)))
     await session.delete(user)
     await session.flush()
     return True
@@ -436,12 +518,30 @@ async def create_report(
     return report
 
 
-async def get_report(session: AsyncSession, report_id: str) -> Report | None:
+def _report_metadata() -> Any:
+    """Read ownership and status before decrypting any report content."""
+    return load_only(
+        Report.id,
+        Report.user_id,
+        Report.created_by_sub,
+        Report.created_at,
+        Report.updated_at,
+        Report.status,
+        Report.error,
+    )
+
+
+async def get_report(
+    session: AsyncSession, report_id: str, *, metadata_only: bool = False
+) -> Report | None:
     """Fetch a single report by id.
 
     Returns ``None`` if the report does not exist.
     """
-    result = await session.execute(select(Report).where(Report.id == report_id))
+    stmt = select(Report).where(Report.id == report_id)
+    if metadata_only:
+        stmt = stmt.options(_report_metadata())
+    result = await session.execute(stmt)
     return result.scalar_one_or_none()
 
 
@@ -464,19 +564,23 @@ async def list_reports_by_user(
     *,
     skip: int = 0,
     limit: int = 20,
+    metadata_only: bool = False,
 ) -> list[Report]:
     """Return a paginated list of reports owned by *user_id* (most recent first).
 
     Includes orphan reports (``user_id IS NULL``) whose ``created_by_sub``
     matches *user_id*.
     """
-    result = await session.execute(
+    stmt = (
         select(Report)
         .where(_report_ownership_filter(user_id))
         .order_by(Report.created_at.desc())
         .offset(skip)
         .limit(limit)
     )
+    if metadata_only:
+        stmt = stmt.options(_report_metadata())
+    result = await session.execute(stmt)
     return list(result.scalars().all())
 
 
@@ -1027,6 +1131,47 @@ async def list_practice_log_entries(
     return list(rows_result.scalars().all()), total
 
 
+async def list_integration_answered_flags(
+    session: AsyncSession, user_id: str, practice_log_ids: list[str]
+) -> dict[str, Any]:
+    """Which parts of each completion's integration entry hold an answer.
+
+    Returns a row per completion that has an entry, keyed by
+    ``practice_log_id``, carrying two booleans, ``capacity_answered`` and
+    ``note_answered``, and the entry's two prompt markers,
+    ``self_check_saved`` and ``reading_saved``, which may be NULL (see
+    :class:`~alchymine.db.models.IntegrationEntry`). A completion with no
+    entry is absent. This is how a reloaded practice card knows which
+    prompts it should not ask again (issue #325).
+
+    Presence only, never content. ``note`` is encrypted at rest and is
+    tested with ``IS NOT NULL`` in SQL, so no note is decrypted or
+    returned. Same rail as :func:`list_recommender_log_rows`.
+
+    One statement for the whole page, not one per row, and bound to the
+    owner on the entry itself: an entry another user wrote against this
+    id is not this user's answer, whatever the route above checked. At
+    most one entry exists per ``(user_id, practice_log_id)``
+    (``uq_integration_entries_user_practice_log``), so the mapping is
+    total.
+    """
+    if not practice_log_ids:
+        return {}
+    result = await session.execute(
+        select(
+            IntegrationEntry.practice_log_id,
+            IntegrationEntry.capacity_delta.is_not(None).label("capacity_answered"),
+            IntegrationEntry.note.is_not(None).label("note_answered"),
+            IntegrationEntry.self_check_saved,
+            IntegrationEntry.reading_saved,
+        ).where(
+            IntegrationEntry.user_id == user_id,
+            IntegrationEntry.practice_log_id.in_(practice_log_ids),
+        )
+    )
+    return {row.practice_log_id: row for row in result.all()}
+
+
 async def list_recommender_log_rows(
     session: AsyncSession, user_id: str, *, window_start_day: str
 ) -> list[Any]:
@@ -1354,6 +1499,9 @@ async def update_ecology_settings(
 
 NOTE_SEPARATOR = "\n\n"
 
+IntegrationSource = Literal["self_check", "reading"]
+"""Which prompt on the completed practice card a save came from."""
+
 
 class IntegrationNoteFull(Exception):
     """The entry's stored note has no room left for the incoming text.
@@ -1487,6 +1635,7 @@ async def upsert_integration_entry(
     reflection_entry_id: str | None = None,
     capacity_delta: int | None = None,
     note: str | None = None,
+    source: IntegrationSource | None = None,
 ) -> tuple[IntegrationEntry, bool]:
     """Write the integration entry for one completion. One row, always.
 
@@ -1504,7 +1653,12 @@ async def upsert_integration_entry(
     - a field it does not carry is left alone, so a save that only has
       a note cannot erase a capacity reading the user already gave;
     - notes accumulate (:func:`merge_notes`) rather than overwrite;
-    - the same save replayed changes nothing.
+    - the same save replayed changes nothing;
+    - *source* sets that prompt's marker true and never clears the
+      other one, so either save order ends with both true. A save with
+      no *source* could have been either prompt, so it turns a false
+      marker into NULL, "nobody can say", rather than leave a "not yet"
+      that may no longer hold. A true marker stays true.
 
     Both reads take the row lock (:func:`integration_entry_select`),
     because both lead to a merge: the found-existing path, and the
@@ -1547,6 +1701,8 @@ async def upsert_integration_entry(
                 purpose=purpose,
                 capacity_delta=capacity_delta,
                 note=merge_notes(None, note, total_char_cap=cap),
+                self_check_saved=None if source is None else source == "self_check",
+                reading_saved=None if source is None else source == "reading",
             )
             .on_conflict_do_nothing(index_elements=["user_id", "practice_log_id"])
         )
@@ -1573,6 +1729,15 @@ async def upsert_integration_entry(
     if capacity_delta is not None:
         entry.capacity_delta = capacity_delta
     entry.note = merged_note
+    if source == "self_check":
+        entry.self_check_saved = True
+    elif source == "reading":
+        entry.reading_saved = True
+    else:
+        if entry.self_check_saved is False:
+            entry.self_check_saved = None
+        if entry.reading_saved is False:
+            entry.reading_saved = None
 
     await session.flush()
     await session.refresh(entry)

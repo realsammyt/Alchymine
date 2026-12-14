@@ -5,9 +5,11 @@ Endpoints:
 - ``POST /auth/login``           — Authenticate and return tokens (+ set httpOnly cookies).
 - ``POST /auth/logout``          — Clear auth cookies.
 - ``POST /auth/refresh``         — Exchange a refresh token for a new access token.
+- ``GET  /auth/refresh/session`` — Bootstrap current browser session (200 null when anonymous).
 - ``GET  /auth/me``              — Return current user info (protected).
 - ``POST /auth/forgot-password`` — Request a password reset token.
 - ``POST /auth/reset-password``  — Reset password using a valid token.
+- ``POST /auth/waitlist``        — Join the public waitlist (no-store, scrubbed 422s).
 """
 
 from __future__ import annotations
@@ -15,22 +17,31 @@ from __future__ import annotations
 import hashlib
 import logging
 import secrets
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, EmailStr, Field
 from sqlalchemy import func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alchymine.api.auth import (
     create_access_token,
     create_refresh_token,
+    decode_access_credentials,
     decode_token,
     get_current_user,
     hash_password,
+    load_active_user_by_id,
+    oauth2_scheme,
     verify_password,
 )
 from alchymine.api.deps import get_db_session
+from alchymine.api.scrubbed import ScrubbedRoute
 from alchymine.config import get_settings
 from alchymine.db.models import InviteCode, User, WaitlistEntry
 from alchymine.email import send_password_reset_email
@@ -94,17 +105,37 @@ class MessageResponse(BaseModel):
     message: str
 
 
+def _bounded(value: object) -> object:
+    # Refuse oversized input before the email parser spends time on it.
+    if isinstance(value, str) and len(value) > 320:
+        raise ValueError("too long")
+    return value
+
+
+WaitlistInterest = Literal["beta", "blueprint", "pro", "founding"]
+
+
 class WaitlistRequest(BaseModel):
     """Request body for public waitlist signup."""
 
-    email: EmailStr
+    model_config = ConfigDict(extra="forbid")
+
+    # Stored lowercased, so case and surrounding spaces never make a second row.
+    email: Annotated[
+        EmailStr, BeforeValidator(_bounded), AfterValidator(str.lower), Field(max_length=254)
+    ]
+    interest: WaitlistInterest = "beta"
 
 
 class WaitlistResponse(BaseModel):
-    """Response for waitlist signup."""
+    """Response for waitlist signup.
+
+    ``already_registered`` stays in the shape for existing clients but is
+    always false: the answer must not reveal whether an address was listed.
+    """
 
     message: str
-    already_registered: bool
+    already_registered: bool = False
 
 
 class UserResponse(BaseModel):
@@ -157,6 +188,17 @@ def _clear_auth_cookies(response: Response) -> None:
     """Remove auth cookies from the client."""
     response.delete_cookie(key="access_token", path="/")
     response.delete_cookie(key="refresh_token", path="/api/v1/auth/refresh")
+
+
+def _build_user_response(user: User) -> UserResponse:
+    """Serialize an active ``User`` row to the shared ``UserResponse`` contract."""
+    return UserResponse(
+        id=user.id,
+        email=user.email or "",
+        version=user.version,
+        created_at=str(user.created_at),
+        is_admin=user.is_admin,
+    )
 
 
 # ─── Endpoints ────────────────────────────────────────────────────────────
@@ -212,33 +254,42 @@ async def register(
     )
     db.add(user)
 
+    # Neither the code (a credential) nor the address goes in the log.
     logger.info(
-        "Invite code '%s' used by %s (%d/%d uses)",
-        invite_code_row.code,
-        body.email,
+        "Invite code id=%d redeemed (%d/%d uses)",
+        invite_code_row.id,
         invite_code_row.uses_count,
         invite_code_row.max_uses,
     )
 
     await db.commit()
     await db.refresh(user)
+    # Read before the best-effort step: a rollback there expires the instance.
+    token_data = {"sub": user.id, "email": user.email}
 
-    # Best-effort: mark the waitlist entry as registered if the invite code matches
+    # Best-effort: whatever code they used, a waitlisted address is now registered.
+    # One conditional UPDATE, case-insensitive so rows stored before
+    # lowercasing still match.
     try:
-        waitlist_result = await db.execute(
-            select(WaitlistEntry).where(WaitlistEntry.email == body.email)
+        await db.execute(
+            update(WaitlistEntry)
+            .where(
+                func.lower(WaitlistEntry.email) == body.email.lower(),
+                WaitlistEntry.status != "registered",
+            )
+            .values(status="registered")
+            .execution_options(synchronize_session=False)
         )
-        waitlist_entry = waitlist_result.scalar_one_or_none()
-        if waitlist_entry is not None and waitlist_entry.status != "registered":
-            waitlist_entry.status = "registered"
-            await db.commit()
-    except Exception:
-        logger.exception(
-            "Failed to update waitlist status for %s — registration continues", body.email
+        await db.commit()
+    except Exception as exc:
+        await db.rollback()
+        # The type only: a database error's text carries the bound address.
+        logger.error(
+            "Could not mark a waitlist entry registered (%s); registration continues",
+            type(exc).__name__,
         )
 
     # Generate tokens
-    token_data = {"sub": user.id, "email": user.email}
     access_token = create_access_token(token_data)
     refresh_token = create_refresh_token(token_data)
 
@@ -277,6 +328,8 @@ async def login(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
         )
+    if not user.is_active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is disabled")
 
     user.last_login_at = datetime.now(UTC)
     await db.commit()
@@ -340,7 +393,7 @@ async def refresh(
         )
 
     user_id = payload.get("sub")
-    if user_id is None:
+    if not isinstance(user_id, str) or not user_id.strip():
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Could not validate credentials",
@@ -354,6 +407,8 @@ async def refresh(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User no longer exists",
         )
+    if not user.is_active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is disabled")
 
     # Reject tokens issued before (or at the same second as) the last
     # password change.  JWT ``iat`` is an integer epoch, so we truncate
@@ -386,6 +441,46 @@ async def refresh(
     )
 
 
+@router.get("/refresh/session", response_model=UserResponse | None)
+async def get_session(
+    request: Request,
+    response: Response,
+    bearer_token: str | None = Depends(oauth2_scheme),
+) -> UserResponse | None:
+    """Bootstrap the current browser session without forcing anonymous 401s.
+
+    Lives under ``/api/v1/auth/refresh`` so browsers send both ``access_token``
+    (path ``/``) and ``refresh_token`` (path ``/api/v1/auth/refresh``) without
+    widening refresh-cookie scope.
+
+    - No credentials at all (no Authorization header, no ``access_token`` cookie,
+      no ``refresh_token`` cookie): returns ``200 null`` with ``no-store`` and
+      performs no database lookup.
+    - Valid active access token: returns the same ``UserResponse`` as ``/auth/me``.
+    - Missing/expired/invalid access token when any credential (including a
+      ``refresh_token`` cookie) is present: returns ``401`` with no DB lookup so
+      browser clients run their coalesced ``POST /auth/refresh`` and retry.
+    - Disabled account returns ``403``; deleted account returns ``401``.
+    """
+    response.headers["Cache-Control"] = "no-store"
+
+    has_auth_header = bool((request.headers.get("authorization") or "").strip())
+    has_access_cookie = bool(request.cookies.get("access_token"))
+    has_refresh_cookie = bool(request.cookies.get("refresh_token"))
+    if not (has_auth_header or has_access_cookie or has_refresh_cookie):
+        return None
+
+    payload = decode_access_credentials(request, bearer_token)
+    # Defer the session until credentials validate. Overrides here implement
+    # the same async generator contract as get_db, including cleanup on error.
+    provider: Callable[[], AsyncGenerator[AsyncSession, None]] = (
+        request.app.dependency_overrides.get(get_db, get_db)
+    )
+    async with asynccontextmanager(provider)() as db:
+        user = await load_active_user_by_id(payload["sub"], db)
+        return _build_user_response(user)
+
+
 @router.get("/me", response_model=UserResponse)
 async def get_me(
     current_user: dict = Depends(get_current_user),
@@ -405,13 +500,7 @@ async def get_me(
             detail="User not found",
         )
 
-    return UserResponse(
-        id=user.id,
-        email=user.email or "",
-        version=user.version,
-        created_at=str(user.created_at),
-        is_admin=user.is_admin,
-    )
+    return _build_user_response(user)
 
 
 # ─── Password Reset ──────────────────────────────────────────────────────
@@ -434,9 +523,7 @@ async def forgot_password(
 
     Always returns a success message regardless of whether the email exists
     (prevents email enumeration). If the email exists, a reset token is
-    generated and logged server-side.
-
-    In production, integrate an email service to deliver the reset link.
+    generated. Store only its hash and send the secret in the email.
     """
     result = await db.execute(select(User).where(User.email == body.email))
     user = result.scalar_one_or_none()
@@ -508,32 +595,42 @@ async def reset_password(
 # ─── Waitlist ─────────────────────────────────────────────────────────────
 
 
-@router.post("/waitlist", response_model=WaitlistResponse)
+WAITLIST_MESSAGE = "You're on the waitlist — we'll be in touch."
+
+
 async def join_waitlist(
     body: WaitlistRequest,
     db: AsyncSession = Depends(get_db),
 ) -> WaitlistResponse:
     """Add an email to the public waitlist.
 
-    Idempotent — always returns 200 to avoid email enumeration.
-    Returns ``already_registered: true`` when the email is already on the list.
+    Always the same 200, so the answer never says whether the address was
+    already listed. An existing row is never touched: its status, invite
+    and original interest stay as they are.
+
+    Race-safe: concurrent submits of one address meet the unique index and
+    ``ON CONFLICT DO NOTHING`` keeps the first. The case-insensitive check
+    before it covers rows stored before addresses were lowercased.
     """
-    result = await db.execute(select(WaitlistEntry).where(WaitlistEntry.email == body.email))
-    existing = result.scalar_one_or_none()
-
-    if existing is not None:
-        return WaitlistResponse(
-            message="You're already on the waitlist.",
-            already_registered=True,
-        )
-
-    entry = WaitlistEntry(email=body.email)
-    db.add(entry)
-    await db.commit()
-
-    logger.info("New waitlist signup: %s", body.email)
-
-    return WaitlistResponse(
-        message="You're on the waitlist — we'll be in touch.",
-        already_registered=False,
+    listed = await db.execute(
+        select(WaitlistEntry.id).where(func.lower(WaitlistEntry.email) == body.email).limit(1)
     )
+    if listed.scalar_one_or_none() is None:
+        insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+        await db.execute(
+            insert(WaitlistEntry)
+            .values(email=body.email, interest=body.interest)
+            .on_conflict_do_nothing(index_elements=["email"])
+        )
+        await db.commit()
+
+    return WaitlistResponse(message=WAITLIST_MESSAGE)
+
+
+router.add_api_route(
+    "/waitlist",
+    join_waitlist,
+    methods=["POST"],
+    response_model=WaitlistResponse,
+    route_class_override=ScrubbedRoute,
+)

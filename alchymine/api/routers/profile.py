@@ -11,7 +11,7 @@ from datetime import date, datetime, time
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -191,22 +191,24 @@ def _user_to_response(user: User) -> ProfileResponse:
 
 @router.post(
     "/profile",
-    status_code=201,
-    responses={200: {"description": "Existing profile updated", "model": ProfileResponse}},
+    status_code=status.HTTP_200_OK,
+    responses={
+        401: {"description": "Authenticated account no longer exists"},
+    },
 )
 async def create_profile(
     request: ProfileCreateRequest,
-    response: Response,
     session: AsyncSession = Depends(get_db_session),
     current_user: dict = Depends(get_current_user),
 ) -> ProfileResponse:
-    """Save the caller's profile intake — create it, or overwrite it.
+    """Save the caller's profile intake onto their existing account.
 
-    A registered account already owns a users row (``/auth/register``
-    writes it, and the JWT ``sub`` IS its primary key), so a plain insert
-    here collided with ``users_pkey`` and turned every such call into a
-    500 (#314).  The route now writes intake onto the existing account
-    instead: 201 when the row is created, 200 when it is updated.
+    Every authenticated request has already been verified against the
+    ``users`` table by ``get_current_user`` (#319), so this route never
+    creates or resurrects a ``users`` row: if the account disappears
+    concurrently between token validation and the write (e.g. a racing
+    ``DELETE /profile/{user_id}``), the call fails with 401 instead of
+    inserting a bare row.
 
     The body is the complete intake payload, so optional fields left out
     are cleared.  Partial edits belong on ``PUT /profile/{user_id}/intake``.
@@ -216,21 +218,27 @@ async def create_profile(
     Account columns (email, password_hash, plan, invite code) and the
     other profile layers are never written here.
     """
-    user, created = await repository.create_or_update_profile(
-        session,
-        full_name=request.full_name,
-        birth_date=request.birth_date,
-        intention=request.intention,
-        intentions=request.resolved_intentions(),
-        birth_time=request.birth_time,
-        birth_city=request.birth_city,
-        birth_timezone=request.birth_timezone,
-        assessment_responses=request.assessment_responses,
-        family_structure=request.family_structure,
-        user_id=current_user["sub"],
-    )
-    if not created:
-        response.status_code = 200
+    try:
+        user, _created = await repository.create_or_update_profile(
+            session,
+            full_name=request.full_name,
+            birth_date=request.birth_date,
+            intention=request.intention,
+            intentions=request.resolved_intentions(),
+            birth_time=request.birth_time,
+            birth_city=request.birth_city,
+            birth_timezone=request.birth_timezone,
+            assessment_responses=request.assessment_responses,
+            family_structure=request.family_structure,
+            user_id=current_user["sub"],
+            allow_create_user=False,
+        )
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not found",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
     try:
         return _user_to_response(user)
     except Exception:
@@ -509,7 +517,8 @@ async def reassess_layer(
 
             generator = NarrativeGenerator()
             result = await generator.generate(system, results)
-            narrative_text = result.narrative
+            if result.ethics_passed:
+                narrative_text = result.narrative
         except CostCeilingExceeded:
             # A tripped breaker is not a narrative failure. Swallowing it
             # here would answer with a silent null while the real situation

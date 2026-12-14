@@ -20,6 +20,9 @@ from alchymine.api.middleware import (
     RateLimitMiddleware,
     RequestIdMiddleware,
     RequestLoggingMiddleware,
+    SQLSafeLogFilter,
+    sanitize_sql_log_record,
+    scrub_sql_log_text,
 )
 from alchymine.api.routers import (
     admin,
@@ -28,10 +31,13 @@ from alchymine.api.routers import (
     biorhythm,
     bridges,
     chat,
+    checkout_sandbox,
     compatibility,
     creative,
     feedback,
+    free_assessment,
     generative_art,
+    growth,
     healing,
     healing_skills,
     health,
@@ -43,6 +49,7 @@ from alchymine.api.routers import (
     perspective,
     practice,
     profile,
+    purpose,
     reports,
     spiral,
     wealth,
@@ -61,20 +68,24 @@ class _JSONFormatter(logging.Formatter):
     """Minimal JSON log formatter using stdlib only."""
 
     def format(self, record: logging.LogRecord) -> str:
+        sanitize_sql_log_record(record)
         log_entry = {
             "timestamp": datetime.now(UTC).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": scrub_sql_log_text(record.getMessage()),
         }
-        if record.exc_info and record.exc_info[0]:
-            log_entry["exception"] = self.formatException(record.exc_info)
+        if record.exc_text:
+            log_entry["exception"] = scrub_sql_log_text(record.exc_text)
+        elif record.exc_info and record.exc_info[0]:
+            log_entry["exception"] = scrub_sql_log_text(self.formatException(record.exc_info))
         return json.dumps(log_entry)
 
 
 def _configure_logging() -> None:
     """Configure structured JSON logging for the API."""
     handler = logging.StreamHandler(sys.stdout)
+    handler.addFilter(SQLSafeLogFilter())
     handler.setFormatter(_JSONFormatter())
     root = logging.getLogger()
     root.handlers.clear()
@@ -94,6 +105,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # operator message and exit non-zero instead of passing the health check
     # and then 500ing on whichever request first reads a profile.
     verify_encryption_key()
+    # Only the API sends reset and invitation mail. The report worker and
+    # migration process can run without access to an email provider key.
+    settings = get_settings()
+    if settings.environment == "production" and not settings.resend_api_key.strip():
+        raise RuntimeError(
+            "RESEND_API_KEY must be set in production for password reset email delivery."
+        )
     await create_tables_if_enabled()
     # Deliberately unguarded. A bad pack or a mistyped PRACTICE_PACK_DIRS
     # stops the container here, where the deploy's own health machinery
@@ -197,13 +215,17 @@ app.include_router(creative.router, prefix="/api/v1", tags=["creative"])
 app.include_router(perspective.router, prefix="/api/v1", tags=["perspective"])
 app.include_router(personality.router, prefix="/api/v1", tags=["personality"])
 app.include_router(practice.router, prefix="/api/v1", tags=["practice"])
+app.include_router(purpose.router, prefix="/api/v1", tags=["purpose"])
+app.include_router(free_assessment.router, prefix="/api/v1", tags=["assessment"])
 app.include_router(journal.router, prefix="/api/v1", tags=["journal"])
 app.include_router(outcomes.router, prefix="/api/v1", tags=["outcomes"])
 app.include_router(chat.router, prefix="/api/v1", tags=["chat"])
 app.include_router(spiral.router, prefix="/api/v1", tags=["spiral"])
 app.include_router(integration.router, prefix="/api/v1", tags=["integration"])
 app.include_router(admin.router, prefix="/api/v1", tags=["admin"])
+app.include_router(checkout_sandbox.router, prefix="/api/v1", tags=["checkout-sandbox"])
 app.include_router(feedback.router, prefix="/api/v1", tags=["feedback"])
+app.include_router(growth.router, prefix="/api/v1", tags=["growth"])
 app.include_router(generative_art.router, prefix="/api/v1", tags=["art"])
 
 # MCP transport — JSON-RPC 2.0 endpoints for all five systems

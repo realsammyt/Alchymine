@@ -171,12 +171,37 @@ class PracticeLogCreate(BaseModel):
     self_check_response: str | None = Field(None, max_length=5000)
 
 
+class PracticeLogIntegration(BaseModel):
+    """Which parts of a completion's integration entry hold an answer.
+
+    Presence, never content: the note itself stays out of the log read.
+    ``capacity_answered`` is false for "Rather not say" as well as for
+    never answering.
+
+    ``note_answered`` cannot say which prompt wrote the note, so the two
+    markers do: ``self_check_saved`` and ``reading_saved`` are true once
+    that prompt's own save landed and false while it has not. Null means
+    nobody can say, either because the entry predates the markers or
+    because a save that named no ``source`` may have answered it. A
+    client should treat null as unanswered, which is how every card
+    behaved before #325.
+    """
+
+    capacity_answered: bool
+    note_answered: bool
+    self_check_saved: bool | None
+    reading_saved: bool | None
+
+
 class PracticeLogResponse(BaseModel):
     """One practice-log row, returned to its owner.
 
     ``reflection`` and ``self_check_response`` are encrypted at rest and
     echoed in plaintext here, which is safe because every route that
     builds this model has already scoped the row to the caller.
+
+    ``integration`` is null when the completion has no integration entry,
+    which is always the case for a row just created.
     """
 
     id: str
@@ -194,6 +219,7 @@ class PracticeLogResponse(BaseModel):
     created_at: datetime | None
     reflection: str | None
     self_check_response: str | None
+    integration: PracticeLogIntegration | None = None
 
 
 class PracticeLogListResponse(BaseModel):
@@ -233,6 +259,14 @@ class IntegrationCreate(BaseModel):
         ),
     )
     note: str | None = Field(None, max_length=5000)
+    source: repository.IntegrationSource | None = Field(
+        None,
+        description=(
+            "Which prompt on the completed card this save came from. Optional, "
+            "so older clients keep working; a save without it leaves the entry "
+            "unable to say which prompt has been answered."
+        ),
+    )
 
 
 class IntegrationResponse(BaseModel):
@@ -731,18 +765,39 @@ async def list_practice_log(
     The range filters on ``day_key``, the user's local day, so "the last
     seven days" means the same thing here as it does on the rhythm
     display. Both bounds are inclusive and either may be omitted.
+
+    Each row carries which parts of its integration entry hold an answer,
+    so a reloaded card does not ask again (#325). One extra query for the
+    page, owner-bound, presence only.
     """
+    user_id = current_user["sub"]
     entries, total = await repository.list_practice_log_entries(
         session,
-        current_user["sub"],
+        user_id,
         from_day=from_day,
         to_day=to_day,
         status=status,
         offset=(page - 1) * per_page,
         limit=per_page,
     )
+    flags = await repository.list_integration_answered_flags(
+        session, user_id, [row.id for row in entries]
+    )
+
+    def _with_flags(row: PracticeLogEntry) -> PracticeLogResponse:
+        response = _log_to_response(row)
+        found = flags.get(row.id)
+        if found is not None:
+            response.integration = PracticeLogIntegration(
+                capacity_answered=bool(found.capacity_answered),
+                note_answered=bool(found.note_answered),
+                self_check_saved=found.self_check_saved,
+                reading_saved=found.reading_saved,
+            )
+        return response
+
     return PracticeLogListResponse(
-        entries=[_log_to_response(row) for row in entries],
+        entries=[_with_flags(row) for row in entries],
         total=total,
         page=page,
         per_page=per_page,
@@ -1041,6 +1096,7 @@ async def create_integration(
             reflection_entry_id=entry.reflection_entry_id,
             capacity_delta=entry.capacity_delta,
             note=entry.note,
+            source=entry.source,
         )
     except repository.IntegrationNoteFull as exc:
         raise HTTPException(status_code=422, detail=NOTE_FULL_DETAIL) from exc

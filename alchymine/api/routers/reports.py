@@ -14,11 +14,14 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
 
-from alchymine.api.auth import Account, get_current_user
+from alchymine.api.auth import Account, get_current_admin, get_current_user
 from alchymine.api.deps import get_db_session
 from alchymine.api.entitlements import require_report, require_report_download
+from alchymine.api.scrubbed import ScrubbedRoute
 from alchymine.db import repository
 from alchymine.db.models import Report, User
 from alchymine.engine.profile import IntakeData
@@ -30,7 +33,10 @@ from alchymine.workers.tasks import generate_report as generate_report_task
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = APIRouter(route_class=ScrubbedRoute)
+
+# Shown to the report owner; never carries a driver or broker message.
+_DISPATCH_FAILED = "Report generation could not be started. Please try again in a moment."
 
 
 # ── Request / Response models ────────────────────────────────────────────
@@ -40,6 +46,9 @@ class ReportRequest(BaseModel):
     """Request to generate a full Alchymine report."""
 
     intake: IntakeData
+    # Sent by the web form to guard an account switch. Only the authenticated
+    # session determines ownership. Older clients send their intake inline.
+    user_id: str | None = Field(default=None, min_length=1, max_length=64)
     user_input: str = Field(
         default="Generate my full Alchymine report",
         description="Free-text description of what the user wants",
@@ -152,6 +161,11 @@ async def create_report(
     withholding systems would save nothing on the bill.
     """
     user_id = account.user_id
+    if request.user_id is not None and request.user_id != user_id:
+        raise HTTPException(
+            status_code=409,
+            detail="Your sign-in changed. No report was started. Reload to continue.",
+        )
 
     # ── Safety guardrail: rate-limit report generation per user ───────
     try:
@@ -177,45 +191,35 @@ async def create_report(
         raise
     except Exception as exc:
         logger.exception("Guardrail check failed for user %s", user_id)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Guardrail check failed: {type(exc).__name__}: {exc}",
-        ) from exc
+        raise HTTPException(status_code=500, detail=_DISPATCH_FAILED) from exc
 
     report_id = str(uuid.uuid4())
     now = datetime.now(UTC).isoformat()
 
-    # ── Defensive FK check: verify user exists before INSERT ──────────
-    # If the JWT references a user that doesn't exist in the DB, the FK
-    # constraint on Report.user_id will cause an IntegrityError.  Check
-    # first and fall back to user_id=None (orphan report).
-    #
-    # ``require_report`` re-reads the user from Postgres and 401s when the
-    # row is gone, so this should now be unreachable in production and the
-    # orphan rows it creates are no longer produced here.  Kept because it
-    # still covers the narrow race where the account is deleted between
-    # the dependency and this INSERT, where an IntegrityError would
-    # otherwise surface as a 500.
-    from sqlalchemy import select
-
-    result = await session.execute(select(User.id).where(User.id == user_id))
-    db_user_id: str | None = result.scalar_one_or_none()
-    if db_user_id is None:
-        logger.warning(
-            "User %s from JWT not found in DB — creating report with user_id=None",
-            user_id,
-        )
+    # The built-in account dependency holds its verified owner through
+    # commit. Retain the creator-based fallback for legacy identity providers
+    # that can verify a subject without a corresponding local user.
+    active = await session.scalar(select(User.is_active).where(User.id == user_id))
+    if active is False:
+        raise HTTPException(status_code=403, detail="Account is disabled")
+    db_user_id = user_id if active else None
 
     # ── Critical section: create and commit the report row ─────────────
+    # Everything the worker needs (the intake overrides any client profile
+    # keys, including intention/intentions) goes into the encrypted row, so
+    # the queued job carries only the id and nothing private reaches Redis.
     try:
         await repository.create_report(
             session,
             report_id=report_id,
             status="pending",
             user_input=request.user_input,
-            user_profile=request.user_profile,
-            user_id=db_user_id,  # None if user doesn't exist in DB
-            created_by_sub=user_id,  # always the JWT sub — ownership for orphan rows
+            user_profile={
+                **(request.user_profile or {}),
+                **request.intake.model_dump(mode="json"),
+            },
+            user_id=db_user_id,
+            created_by_sub=user_id,
         )
         await session.commit()
     except Exception as exc:
@@ -224,67 +228,55 @@ async def create_report(
             user_id,
             report_id,
         )
-        raise HTTPException(
-            status_code=500,
-            detail=f"Report creation failed: {type(exc).__name__}: {exc}",
-        ) from exc
+        raise HTTPException(status_code=500, detail=_DISPATCH_FAILED) from exc
 
-    # ── Best-effort section: intake persistence + task dispatch ─────────
-    # Nothing below may raise.  Wrap in a single try/except so any
-    # unexpected failure is logged but never surfaces as a 500.
-    try:
-        # Persist intake to the user's profile (cross-device sync).
-        if db_user_id is not None:
-            try:
-                intake_persist = request.intake.model_dump(mode="json")
-                from datetime import date as date_type
-                from datetime import time as time_type
+    # The web form saved the member's details separately. A report snapshot
+    # should not overwrite newer edits or bypass the opt-in answer save.
+    # Retain best-effort intake sync for older, single-request clients.
+    if db_user_id is not None and request.user_id is None:
+        try:
+            intake_persist = request.intake.model_dump(mode="json")
+            from datetime import date as date_type
+            from datetime import time as time_type
 
-                intake_persist["birth_date"] = date_type.fromisoformat(intake_persist["birth_date"])
-                if intake_persist.get("birth_time"):
-                    intake_persist["birth_time"] = time_type.fromisoformat(
-                        intake_persist["birth_time"]
-                    )
-                else:
-                    intake_persist["birth_time"] = None
-                if hasattr(intake_persist.get("intention"), "value"):
-                    intake_persist["intention"] = intake_persist["intention"]
-                await repository.update_layer(session, user_id, "intake", intake_persist)
-                await session.commit()
-            except LookupError:
-                await session.rollback()
+            intake_persist["birth_date"] = date_type.fromisoformat(intake_persist["birth_date"])
+            if intake_persist.get("birth_time"):
+                intake_persist["birth_time"] = time_type.fromisoformat(intake_persist["birth_time"])
+            else:
+                intake_persist["birth_time"] = None
+            await repository.update_layer(session, user_id, "intake", intake_persist)
+            await session.commit()
+        except Exception as exc:
+            if isinstance(exc, LookupError):
                 logger.warning(
-                    "Cannot persist intake for user %s: user row not found in DB",
-                    user_id,
+                    "Cannot persist intake for user %s: user row not found in DB", user_id
                 )
-            except Exception:
+            else:
+                logger.exception("Failed to persist intake data for user %s", user_id)
+            try:
                 await session.rollback()
-                logger.exception(
-                    "Failed to persist intake data for user %s",
-                    user_id,
-                )
+            except Exception:
+                logger.exception("Rollback after intake persist failed for user %s", user_id)
 
-        # Build profile dict and dispatch Celery task.
-        intake_dict = request.intake.model_dump(mode="json")
-        profile_data = request.user_profile or {}
-        profile_data.update(intake_dict)
-
-        generate_report_task.delay(
-            report_id,
-            request.user_input,
-            profile_data,
-            request.intake.intention.value,
-            [i.value for i in request.intake.intentions],
-        )
-    except Exception:
-        # Catch-all: log everything but NEVER let this become a 500.
-        # The report row is already committed — the task can be retried.
-        logger.exception(
-            "Best-effort post-commit work failed for report %s (user %s). "
-            "Report row exists but task may not have been dispatched.",
-            report_id,
-            user_id,
-        )
+    # Publish only the report id. Broker retries run outside the API event loop.
+    try:
+        await run_in_threadpool(generate_report_task.delay, report_id)
+    except Exception as exc:
+        logger.error("Could not queue report %s (%s)", report_id, type(exc).__name__)
+        try:
+            # Only a still-pending row: if the job did get through, the worker's
+            # own state (generating, complete, failed) stands.
+            await session.execute(
+                update(Report)
+                .where(Report.id == report_id, Report.status == "pending")
+                .values(status="failed", error=_DISPATCH_FAILED)
+            )
+            await session.commit()
+        except Exception:
+            logger.exception("Could not mark report %s failed after dispatch error", report_id)
+        raise HTTPException(
+            status_code=503, detail=_DISPATCH_FAILED, headers={"Retry-After": "30"}
+        ) from exc
 
     return ReportStatus(
         id=report_id,
@@ -302,79 +294,52 @@ async def create_report(
 @router.get("/reports/diagnose")
 async def diagnose_reports(
     session: AsyncSession = Depends(get_db_session),
-    current_user: dict = Depends(get_current_user),
+    _admin: User = Depends(get_current_admin),
 ) -> JSONResponse:
-    """Diagnostic endpoint to check all components needed for report creation.
+    """Admin readiness check. No driver messages, keys, node names or user data."""
+    from alchymine.db.encryption import _get_fernet
+    from alchymine.workers.celery_app import celery_app
 
-    Returns a JSON object with pass/fail status for each component.
-    Requires authentication (same as POST /reports).
-    """
-    from sqlalchemy import select, text
-
-    checks: dict[str, dict[str, object]] = {}
-    user_id = current_user["sub"]
-
-    # 1. DB connectivity
+    checks: dict[str, str] = {}
     try:
-        await session.execute(text("SELECT 1"))
-        checks["db_connection"] = {"status": "pass"}
-    except Exception as exc:
-        checks["db_connection"] = {"status": "fail", "error": f"{type(exc).__name__}: {exc}"}
-
-    # 2. User existence (FK target)
-    try:
-        result = await session.execute(select(User.id).where(User.id == user_id))
-        user_row = result.scalar_one_or_none()
-        if user_row:
-            checks["user_exists"] = {"status": "pass", "user_id": user_id}
-        else:
-            checks["user_exists"] = {
-                "status": "fail",
-                "error": f"No user row for JWT sub={user_id}",
-            }
-    except Exception as exc:
-        checks["user_exists"] = {"status": "fail", "error": f"{type(exc).__name__}: {exc}"}
-
-    # 3. Encryption key availability
-    try:
-        from alchymine.db.encryption import _get_fernet
-
         _get_fernet()
-        checks["encryption_key"] = {"status": "pass"}
-    except Exception as exc:
-        checks["encryption_key"] = {"status": "fail", "error": f"{type(exc).__name__}: {exc}"}
+        checks["encryption_key"] = "pass"
+    except Exception:
+        checks["encryption_key"] = "fail"
 
-    # 4. Report table writable (insert + rollback)
     try:
-        test_id = f"diag-{uuid.uuid4()}"
-        test_report = Report(id=test_id, status="diagnostic", user_id=None)
-        session.add(test_report)
+        # Use a valid 36-character key, even on databases enforcing VARCHAR.
+        session.add(Report(id=str(uuid.uuid4()), status="diagnostic", user_id=None))
         await session.flush()
+        checks["report_insert"] = "pass"
+    except Exception:
+        checks["report_insert"] = "fail"
+    finally:
         await session.rollback()
-        checks["report_insert"] = {"status": "pass"}
-    except Exception as exc:
-        await session.rollback()
-        checks["report_insert"] = {"status": "fail", "error": f"{type(exc).__name__}: {exc}"}
 
-    # 5. Celery/Redis connectivity
     try:
-        from alchymine.workers.celery_app import celery_app
+        replies = await run_in_threadpool(celery_app.control.inspect(timeout=2).active_queues)
+        listening = any(
+            queue.get("name") == "reports"
+            for queues in (replies or {}).values()
+            for queue in queues
+        )
+        checks["report_consumer"] = "pass" if listening else "fail"
+    except Exception:
+        checks["report_consumer"] = "fail"
 
-        insp = celery_app.control.inspect(timeout=2)
-        ping = insp.ping()
-        if ping:
-            checks["celery_workers"] = {"status": "pass", "workers": list(ping.keys())}
-        else:
-            checks["celery_workers"] = {"status": "warn", "error": "No workers responded"}
-    except Exception as exc:
-        checks["celery_workers"] = {"status": "fail", "error": f"{type(exc).__name__}: {exc}"}
-
-    all_pass = all(c["status"] == "pass" for c in checks.values())
-
+    ready = all(value == "pass" for value in checks.values())
     return JSONResponse(
-        status_code=200 if all_pass else 503,
-        content={"overall": "pass" if all_pass else "fail", "checks": checks},
+        status_code=200 if ready else 503,
+        content={"overall": "pass" if ready else "fail", "checks": checks},
     )
+
+
+def _owner_error(error: str | None) -> str | None:
+    # Older failed rows can contain exception text from an earlier release.
+    if error is None or error == _DISPATCH_FAILED:
+        return error
+    return "Report generation failed. Please try again."
 
 
 @router.get("/reports/{report_id}/status")
@@ -387,7 +352,7 @@ async def get_report_status(
 
     Returns 404 if the report_id is not recognised.
     """
-    report = await repository.get_report(session, report_id)
+    report = await repository.get_report(session, report_id, metadata_only=True)
     if report is None:
         raise HTTPException(status_code=404, detail="Report not found")
     _ensure_report_access(report, current_user["sub"])
@@ -412,7 +377,7 @@ async def get_report(
     - **202** -- report is still pending or generating.
     - **404** -- report_id not found.
     """
-    report = await repository.get_report(session, report_id)
+    report = await repository.get_report(session, report_id, metadata_only=True)
     if report is None:
         raise HTTPException(status_code=404, detail="Report not found")
     _ensure_report_access(report, current_user["sub"])
@@ -426,8 +391,8 @@ async def get_report(
     return ReportResult(
         id=report.id,
         status=report.status,
-        result=report.result,
-        error=report.error,
+        result=await report.awaitable_attrs.result,
+        error=_owner_error(report.error),
         created_at=report.created_at.isoformat() if report.created_at else "",
         updated_at=report.updated_at.isoformat() if report.updated_at else None,
     )
@@ -457,7 +422,7 @@ async def get_report_html(
     - **202** -- report is still being generated.
     - **404** -- report_id not found.
     """
-    report = await repository.get_report(session, report_id)
+    report = await repository.get_report(session, report_id, metadata_only=True)
     if report is None:
         raise HTTPException(status_code=404, detail="Report not found")
     _ensure_report_access(report, current_user["sub"])
@@ -484,7 +449,7 @@ async def get_report_html(
     entry = {
         "report_id": report.id,
         "status": report.status,
-        "result": report.result,
+        "result": await report.awaitable_attrs.result,
         "created_at": report.created_at.isoformat() if report.created_at else "",
     }
 
@@ -512,7 +477,7 @@ async def get_report_pdf(
     - **402** -- the caller's plan does not include report downloads.
     - **404** -- report not found, not complete, or PDF not yet generated.
     """
-    report = await repository.get_report(session, report_id)
+    report = await repository.get_report(session, report_id, metadata_only=True)
     if report is None:
         raise HTTPException(status_code=404, detail="Report not found")
     _ensure_report_access(report, account.user_id)
@@ -523,15 +488,14 @@ async def get_report_pdf(
             detail=f"Report is not complete (status: {report.status})",
         )
 
-    if not report.pdf_data:
+    pdf_bytes = await report.awaitable_attrs.pdf_data  # deferred: only this route decrypts it
+    if not pdf_bytes:
         raise HTTPException(
             status_code=404,
             detail="PDF has not been generated for this report",
         )
 
     import io
-
-    pdf_bytes = report.pdf_data
 
     return StreamingResponse(
         io.BytesIO(pdf_bytes),
@@ -558,7 +522,9 @@ async def list_user_reports(
     if current_user["sub"] != user_id:
         raise HTTPException(status_code=403, detail="Access denied")
     try:
-        reports = await repository.list_reports_by_user(session, user_id, skip=skip, limit=limit)
+        reports = await repository.list_reports_by_user(
+            session, user_id, skip=skip, limit=limit, metadata_only=True
+        )
         total = await repository.count_reports_by_user(session, user_id)
     except Exception:
         logger.exception("Failed to query reports for user %s", user_id)
@@ -569,7 +535,7 @@ async def list_user_reports(
                 id=r.id,
                 status=r.status,
                 result=None,
-                error=r.error,
+                error=_owner_error(r.error),
                 created_at=r.created_at.isoformat() if r.created_at else "",
                 updated_at=r.updated_at.isoformat() if r.updated_at else None,
             )

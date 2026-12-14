@@ -34,7 +34,6 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
-    LargeBinary,
     String,
     Text,
     Time,
@@ -45,7 +44,13 @@ from sqlalchemy.dialects.postgresql import JSON as PG_JSON
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from alchymine.db.base import Base
-from alchymine.db.encryption import EncryptedJSON, EncryptedString
+from alchymine.db.encryption import (
+    EncryptedBytesCompat,
+    EncryptedJSON,
+    EncryptedJSONCompat,
+    EncryptedString,
+    EncryptedTextCompat,
+)
 
 # ─── Helpers ────────────────────────────────────────────────────────────
 
@@ -185,7 +190,7 @@ class InviteCode(Base):
     )
 
     def __repr__(self) -> str:
-        return f"<InviteCode code={self.code!r} uses={self.uses_count}/{self.max_uses}>"
+        return f"<InviteCode id={self.id!r} uses={self.uses_count}/{self.max_uses}>"
 
 
 # ─── AdminAuditLog ──────────────────────────────────────────────────────
@@ -196,7 +201,10 @@ class AdminAuditLog(Base):
 
     __tablename__ = "admin_audit_log"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    # SQLite requires INTEGER PRIMARY KEY for generated identifiers.
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True
+    )
     admin_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
@@ -239,7 +247,9 @@ class IntakeData(Base):
     )
     intention: Mapped[str] = mapped_column(String(50), nullable=False)
     intentions: Mapped[list | None] = mapped_column(JSONColumn, nullable=True)
-    assessment_responses: Mapped[dict | None] = mapped_column(JSONColumn, nullable=True)
+    # Keep legacy JSON objects readable and encrypt new responses, including
+    # risk preferences, in the same column.
+    assessment_responses: Mapped[dict | None] = mapped_column(EncryptedJSONCompat(), nullable=True)
     family_structure: Mapped[str | None] = mapped_column(String(200), nullable=True)
 
     # Relationship
@@ -253,7 +263,7 @@ class IntakeData(Base):
         return [self.intention]
 
     def __repr__(self) -> str:
-        return f"<IntakeData user_id={self.user_id!r} name={self.full_name!r}>"
+        return f"<IntakeData user_id={self.user_id!r}>"
 
 
 # ─── IdentityProfile ───────────────────────────────────────────────────
@@ -511,14 +521,22 @@ class Report(Base):
         index=True,
         comment="pending | generating | complete | failed",
     )
-    user_input: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # SENSITIVE: the *Compat types encrypt new writes inside the existing SQL
+    # types and read pre-encryption rows as written (#342).
+    user_input: Mapped[str | None] = mapped_column(EncryptedTextCompat(), nullable=True)
     user_profile: Mapped[dict | None] = mapped_column(
         EncryptedJSON(), nullable=True, comment="Encrypted — may contain PII from intake"
     )
-    result: Mapped[dict | None] = mapped_column(JSONColumn, nullable=True)
-    html_content: Mapped[str | None] = mapped_column(Text, nullable=True)
+    result: Mapped[dict | None] = mapped_column(EncryptedJSONCompat(), nullable=True)
+    # Deferred so status polls and listings never load or decrypt the bodies;
+    # read them with ``await report.awaitable_attrs.<name>``.
+    html_content: Mapped[str | None] = mapped_column(
+        EncryptedTextCompat(), nullable=True, deferred=True
+    )
     pdf_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    pdf_data: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    pdf_data: Mapped[bytes | None] = mapped_column(
+        EncryptedBytesCompat(), nullable=True, deferred=True
+    )
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
@@ -631,6 +649,11 @@ class WaitlistEntry(Base):
         Integer, ForeignKey("invite_codes.id", ondelete="SET NULL"), nullable=True
     )
     notes: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # What the visitor said they wanted when they joined. Written on insert
+    # only: a later submit for the same address never changes it.
+    interest: Mapped[str] = mapped_column(
+        String(16), default="beta", server_default="beta", nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
     )
@@ -639,7 +662,24 @@ class WaitlistEntry(Base):
     )
 
     def __repr__(self) -> str:
-        return f"<WaitlistEntry id={self.id!r} email={self.email!r} status={self.status!r}>"
+        # No address: reprs end up in logs.
+        return f"<WaitlistEntry id={self.id!r} status={self.status!r}>"
+
+
+class GrowthDailyCount(Base):
+    """Anonymous funnel tally: one count per UTC day, channel and event.
+
+    The only thing the public growth beacon writes. There is no row per
+    visit and no column that could hold an id, a URL or an account, so a
+    count can never be traced back to a person.
+    """
+
+    __tablename__ = "growth_daily_counts"
+
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    channel: Mapped[str] = mapped_column(String(16), primary_key=True)
+    event: Mapped[str] = mapped_column(String(32), primary_key=True)
+    count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
 # --- FeedbackEntry ────────────────────────────────────────────────────
@@ -1134,6 +1174,13 @@ class IntegrationEntry(Base):
     constraint, because SQLite cannot add a constraint to an existing
     table without rebuilding it. Rows with a NULL ``practice_log_id``
     are unaffected: NULLs do not compare equal on either dialect.
+
+    ``self_check_saved`` and ``reading_saved`` say which of the two
+    prompts has saved here, because the note alone cannot: either prompt
+    can write it (#325). True means that prompt's own save landed, false
+    means it has not, and NULL means nobody can say. NULL is what rows
+    from before migration 0023 hold, and what a save that does not name
+    its prompt leaves behind in place of a false.
     """
 
     __tablename__ = "integration_entries"
@@ -1169,6 +1216,8 @@ class IntegrationEntry(Base):
         Integer, nullable=True, comment="user self-report, -2..+2, optional"
     )
     note: Mapped[str | None] = mapped_column(EncryptedString(), nullable=True)
+    self_check_saved: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    reading_saved: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -1177,3 +1226,41 @@ class IntegrationEntry(Base):
         return (
             f"<IntegrationEntry id={self.id!r} user_id={self.user_id!r} purpose={self.purpose!r}>"
         )
+
+
+class PurposePath(Base):
+    """A member's purpose path: their experiments, check-ins and reviews.
+
+    One row per account, so ``user_id`` is both the primary key and the
+    foreign key, like ``ecology_state``. The whole path is one
+    ``EncryptedJSON`` document because it is read and written whole and
+    nothing aggregates over it in SQL.
+
+    ``revision`` is an opaque random token, replaced on every write.
+    Writes are compare-and-set against it, so a stale tab can never
+    overwrite a newer save, and a fresh random value (not a counter)
+    means a path deleted and recreated elsewhere never matches an old
+    tab's revision by coincidence.
+    """
+
+    __tablename__ = "purpose_paths"
+
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    revision: Mapped[str] = mapped_column(
+        String(64), nullable=False, comment="opaque, fresh random token on every write"
+    )
+    path: Mapped[dict] = mapped_column(
+        EncryptedJSON(), nullable=False, comment="SENSITIVE — encrypted"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    def __repr__(self) -> str:
+        # No path content, ever: reprs end up in logs.
+        return f"<PurposePath user_id={self.user_id!r}>"
