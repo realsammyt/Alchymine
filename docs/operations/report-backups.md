@@ -39,6 +39,11 @@ is running, they use local `pg_dump`/`pg_restore`/`psql` with `POSTGRES_HOST`
 and `POSTGRES_PORT`. Passwords come from libpq (`~/.pgpass` or `PGPASSWORD` in
 your own shell). The scripts never read `.env` files and never print a password.
 
+Set `REQUIRE_CONTAINER=1` to stop if the specified container is unavailable.
+The [hosted preflight](purpose-release.md#run-the-hosted-preflight) uses this
+mode for both commands. It keeps the archive in its own owner-only directory
+and runs the restore in a temporary PostgreSQL container with no external network.
+
 They read `POSTGRES_USER` and `POSTGRES_DB` from the environment. The default
 for both is `alchymine`, the same as in compose. If production uses other
 names, export just those two variables before running the scripts.

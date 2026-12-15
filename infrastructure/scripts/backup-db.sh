@@ -14,6 +14,7 @@
 #   POSTGRES_HOST       — database host for local tools (default: db)
 #   POSTGRES_PORT       — database port for local tools (default: 5432)
 #   POSTGRES_CONTAINER  — running container to exec into (default: alchymine-db)
+#   REQUIRE_CONTAINER   — set to 1 to refuse fallback to local PostgreSQL tools
 #   BACKUP_RETENTION    — days to keep backups, 0 keeps all (default: 30)
 #
 # The dump goes to a hidden owner-only temp file, is checked with gzip -t and
@@ -71,6 +72,8 @@ if container_running; then
     MODE="docker exec ${POSTGRES_CONTAINER}"
     run_pg() { docker exec -i "${POSTGRES_CONTAINER}" "$@"; }
     CONN=(-U "${POSTGRES_USER}")
+elif [[ ${REQUIRE_CONTAINER:-0} == 1 ]]; then
+    fail "Expected database container is unavailable. No fallback permitted."
 elif command -v pg_dump >/dev/null 2>&1 && command -v pg_restore >/dev/null 2>&1; then
     MODE="local pg_dump (${POSTGRES_HOST}:${POSTGRES_PORT})"
     run_pg() { "$@"; }
