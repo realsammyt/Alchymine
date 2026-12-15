@@ -22,24 +22,15 @@ would otherwise ship:
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import Iterator
 
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
 
 import alchymine.db.models  # noqa: F401 — register models with metadata
 from alchymine.api.auth import get_current_user
-from alchymine.api.deps import get_db_session
 from alchymine.api.main import app
-from alchymine.db.base import Base
 
 from .conftest import TEST_USER_ID
 
@@ -53,40 +44,9 @@ def _set_encryption_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ALCHYMINE_ENCRYPTION_KEY", Fernet.generate_key().decode())
 
 
-async def _create_tables(engine: AsyncEngine) -> None:
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-
 @pytest.fixture
-def client() -> Iterator[TestClient]:
-    """A TestClient wired to an in-memory SQLite engine."""
-    engine = create_async_engine(
-        "sqlite+aiosqlite://",
-        connect_args={"check_same_thread": False},
-        echo=False,
-    )
-    loop = asyncio.new_event_loop()
-    loop.run_until_complete(_create_tables(engine))
-
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
-    async def _override_session() -> AsyncGenerator[AsyncSession, None]:
-        async with factory() as session:
-            try:
-                yield session
-                await session.commit()
-            except Exception:
-                await session.rollback()
-                raise
-
-    app.dependency_overrides[get_db_session] = _override_session
-    try:
-        yield TestClient(app)
-    finally:
-        app.dependency_overrides.pop(get_db_session, None)
-        loop.run_until_complete(engine.dispose())
-        loop.close()
+def client() -> TestClient:
+    return TestClient(app)
 
 
 @pytest.fixture
@@ -402,3 +362,157 @@ class TestOwnership:
     ) -> None:
         created = _log(client, user_id=TEST_USER_ID).json()
         assert created["user_id"] == OTHER_USER_ID
+
+
+# ─── Integration state on log rows (#325) ───────────────────────────────
+
+
+def _integrate(client: TestClient, log_id: str, **fields: object):
+    return client.post("/api/v1/practice/integration", json={"practice_log_id": log_id, **fields})
+
+
+def _integration_by_id(client: TestClient) -> dict:
+    entries = client.get("/api/v1/practice/log").json()["entries"]
+    return {entry["id"]: entry["integration"] for entry in entries}
+
+
+def _flags(
+    capacity: bool,
+    note: bool,
+    self_check: bool | None = None,
+    reading: bool | None = None,
+) -> dict:
+    return {
+        "capacity_answered": capacity,
+        "note_answered": note,
+        "self_check_saved": self_check,
+        "reading_saved": reading,
+    }
+
+
+class TestIntegrationFlags:
+    """A reloaded card has to know which prompts its completion already answered."""
+
+    def test_a_fresh_completion_has_no_integration(self, client: TestClient) -> None:
+        created = _log(client).json()
+
+        assert created["integration"] is None
+        assert _integration_by_id(client) == {created["id"]: None}
+
+    def test_saves_that_name_no_prompt_leave_the_markers_unknown(self, client: TestClient) -> None:
+        """A client from before ``source`` existed: presence is reported, provenance is not."""
+        untouched = _log(client).json()["id"]
+        note_only = _log(client).json()["id"]
+        capacity_only = _log(client).json()["id"]
+        empty = _log(client).json()["id"]
+        both = _log(client).json()["id"]
+
+        assert _integrate(client, note_only, note="Settling, mostly.").status_code == 201
+        assert _integrate(client, capacity_only, capacity_delta=-1).status_code == 201
+        assert _integrate(client, empty).status_code == 201
+        assert _integrate(client, both, note="Settling.").status_code == 201
+        assert _integrate(client, both, capacity_delta=2).status_code == 200
+
+        assert _integration_by_id(client) == {
+            untouched: None,
+            note_only: _flags(False, True),
+            capacity_only: _flags(True, False),
+            empty: _flags(False, False),
+            both: _flags(True, True),
+        }
+
+    def test_a_note_typed_into_the_reading_answers_the_reading_only(
+        self, client: TestClient
+    ) -> None:
+        """The #325 regression: "Rather not say" plus a note, exactly as the card sends it."""
+        log_id = _log(client).json()["id"]
+
+        saved = _integrate(
+            client, log_id, capacity_delta=None, note="Calmer than I expected.", source="reading"
+        )
+
+        assert saved.status_code == 201
+        assert _integration_by_id(client) == {log_id: _flags(False, True, False, True)}
+
+    def test_a_reading_saved_with_nothing_chosen_is_still_answered(
+        self, client: TestClient
+    ) -> None:
+        log_id = _log(client).json()["id"]
+
+        _integrate(client, log_id, capacity_delta=None, note=None, source="reading")
+
+        assert _integration_by_id(client) == {log_id: _flags(False, False, False, True)}
+
+    def test_the_self_check_answers_the_self_check_only(self, client: TestClient) -> None:
+        log_id = _log(client).json()["id"]
+
+        _integrate(client, log_id, note="Settling, mostly.", source="self_check")
+
+        assert _integration_by_id(client) == {log_id: _flags(False, True, True, False)}
+
+    @pytest.mark.parametrize("first", ["self_check", "reading"])
+    def test_both_prompts_end_answered_in_either_order(
+        self, client: TestClient, first: str
+    ) -> None:
+        log_id = _log(client).json()["id"]
+        saves = {
+            "self_check": {"note": "Settling, mostly.", "source": "self_check"},
+            "reading": {"capacity_delta": None, "note": "Calmer.", "source": "reading"},
+        }
+        second = "reading" if first == "self_check" else "self_check"
+
+        assert _integrate(client, log_id, **saves[first]).status_code == 201
+        assert _integrate(client, log_id, **saves[second]).status_code == 200
+
+        assert _integration_by_id(client) == {log_id: _flags(False, True, True, True)}
+
+    def test_an_unknown_source_is_refused_and_writes_nothing(self, client: TestClient) -> None:
+        log_id = _log(client).json()["id"]
+
+        refused = _integrate(client, log_id, note="Settling.", source="journal")
+
+        assert refused.status_code == 422
+        assert _integration_by_id(client) == {log_id: None}
+
+    def test_the_flags_carry_no_note_text(self, client: TestClient) -> None:
+        log_id = _log(client).json()["id"]
+        _integrate(client, log_id, note="Only mine.", capacity_delta=1, source="reading")
+
+        response = client.get("/api/v1/practice/log")
+
+        assert "Only mine." not in response.text
+        assert set(response.json()["entries"][0]["integration"]) == {
+            "capacity_answered",
+            "note_answered",
+            "self_check_saved",
+            "reading_saved",
+        }
+
+    def test_a_replayed_save_leaves_the_flags_as_they_were(self, client: TestClient) -> None:
+        log_id = _log(client).json()["id"]
+        _integrate(client, log_id, note="Settling, mostly.", source="self_check")
+        before = _integration_by_id(client)
+
+        replayed = _integrate(client, log_id, note="Settling, mostly.", source="self_check")
+
+        assert replayed.status_code == 200
+        assert _integration_by_id(client) == before
+
+    def test_another_user_cannot_answer_for_my_completion(
+        self, client: TestClient, as_other_user
+    ) -> None:
+        log_id = _log(client).json()["id"]  # Logged as user-2, the owner here.
+
+        async def _test_user() -> dict:
+            return {"sub": TEST_USER_ID, "email": "test@example.com"}
+
+        app.dependency_overrides[get_current_user] = _test_user
+        assert _integrate(client, log_id, capacity_delta=2, source="reading").status_code == 404
+        assert _integrate(client, log_id, note="Not mine.", source="self_check").status_code == 404
+        assert client.get("/api/v1/practice/log").json()["entries"] == []
+
+        async def _owner() -> dict:
+            return {"sub": OTHER_USER_ID, "email": "other@example.com"}
+
+        app.dependency_overrides[get_current_user] = _owner
+        assert _integration_by_id(client) == {log_id: None}

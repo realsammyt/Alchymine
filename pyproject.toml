@@ -32,7 +32,7 @@ dependencies = [
     "cryptography>=43.0.0",
     # 2026.10.19 drops the 8 compromised eMudhra intermediates (httpx/anthropic trust store)
     "certifi>=2026.10.19",
-    "python-jose[cryptography]>=3.3.0",
+    "PyJWT>=2.10.0",
     "passlib[bcrypt]>=1.7.4",
     # LLM
     # 2.x is a breaking major (no temperature kwarg); cap until migrated
@@ -68,6 +68,7 @@ dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
     "pytest-cov>=6.0.0",
+    "pytest-xdist>=3.8,<4",
     "httpx>=0.28.0",
     "aiosqlite>=0.20.0",
     # Linting
@@ -130,7 +131,6 @@ module = [
     "celery.*",
     "redis.*",
     "swisseph.*",
-    "jose.*",
     "passlib.*",
     "bcrypt.*",
     "fastapi.*",
@@ -163,6 +163,7 @@ check_untyped_defs = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.hatch.build.targets.wheel]
 packages = ["alchymine"]

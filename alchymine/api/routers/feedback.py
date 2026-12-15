@@ -16,12 +16,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from alchymine.api.auth import get_current_admin
 from alchymine.api.deps import get_db_session
+from alchymine.api.scrubbed import ScrubbedRoute
 from alchymine.db import repository
 from alchymine.db.models import FeedbackEntry, User
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = APIRouter(route_class=ScrubbedRoute)
 
 _VALID_CATEGORIES = {"general", "bug", "feature", "praise", "other"}
 _VALID_STATUSES = {"new", "reviewed", "resolved", "dismissed"}
@@ -40,7 +41,7 @@ class FeedbackCreate(BaseModel):
     message: str = Field(..., min_length=10, max_length=2000, description="Feedback message")
     email: EmailStr | None = Field(default=None, description="Optional contact email")
     page_url: str | None = Field(
-        default=None, description="URL of the page feedback was submitted from"
+        default=None, max_length=500, description="Optional page where feedback was submitted"
     )
 
     @field_validator("category", mode="before")

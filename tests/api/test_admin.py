@@ -1,15 +1,9 @@
 """Tests for admin panel API endpoints.
 
-Uses an in-memory SQLite database and overrides both ``get_current_admin``
-and the admin router's ``get_db`` so no external services are needed.
+Uses the app's database dependency with an isolated SQLite engine.
+The admin override inserts a real user in that same database.
 
-The ``_audit`` helper in the admin router writes to ``AdminAuditLog`` which
-uses a ``BigInteger`` primary key.  SQLite only supports autoincrement for a
-column declared as exactly ``INTEGER PRIMARY KEY``; ``BIGINT`` disables that
-and produces a NOT NULL violation.  We patch ``_audit`` to a no-op in all
-tests so the write-path tests exercise the real business logic without
-tripping over this SQLite limitation (production runs PostgreSQL which
-handles BigInteger autoincrement correctly).
+The SQLite model uses an INTEGER primary key so these tests exercise real audit writes.
 """
 
 from __future__ import annotations
@@ -18,12 +12,10 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from alchymine.api.auth import get_current_admin
 from alchymine.api.main import app
 from alchymine.api.routers import admin as admin_module
-from alchymine.db.base import Base
 from alchymine.db.models import InviteCode, User
 
 # ─── Helpers ──────────────────────────────────────────────────────────────
@@ -57,60 +49,14 @@ def _make_real_admin(session_factory) -> User:
 
 
 @pytest.fixture(autouse=True)
-def _patch_audit():
-    """Patch the admin router's _audit helper to a no-op async function.
-
-    AdminAuditLog uses BigInteger PK which SQLite only supports as autoincrement
-    when declared as INTEGER (not BIGINT).  Production runs PostgreSQL; this
-    patch lets the test DB stay SQLite without schema changes.
-    """
-    with patch.object(admin_module, "_audit", new=AsyncMock(return_value=None)):
-        yield
-
-
-@pytest.fixture(autouse=True)
-def _override_admin_db():
-    """Override the admin router's get_db with an in-memory SQLite session.
-
-    Also seeds the schema and yields a (engine, session_factory) pair so
-    other fixtures can insert test data into the same database.
-    """
-    engine = create_async_engine(
-        "sqlite+aiosqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-    )
-    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
-    import asyncio
-
-    async def _init_schema():
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-
-    asyncio.run(_init_schema())
-
-    async def _get_test_db():
-        async with session_factory() as session:
-            yield session
-
-    app.dependency_overrides[admin_module.get_db] = _get_test_db
-
-    # Expose session_factory on the fixture value so other fixtures can use it
-    _override_admin_db.session_factory = session_factory  # type: ignore[attr-defined]
-
-    yield session_factory
-
-    app.dependency_overrides.pop(admin_module.get_db, None)
-
-
-@pytest.fixture(autouse=True)
-def _override_admin_auth(_override_admin_db):
+def _override_admin_auth(api_sessions):
     """Override get_current_admin to return a real User row from the test DB."""
-    session_factory = _override_admin_db
-    admin_user = _make_real_admin(session_factory)
+    admin_user = _make_real_admin(api_sessions)
     app.dependency_overrides[get_current_admin] = lambda: admin_user
-    yield admin_user
-    app.dependency_overrides.pop(get_current_admin, None)
+    try:
+        yield admin_user
+    finally:
+        app.dependency_overrides.pop(get_current_admin, None)
 
 
 @pytest.fixture
@@ -120,14 +66,12 @@ def client() -> TestClient:
 
 
 @pytest.fixture
-def seeded_invite_code(_override_admin_db) -> InviteCode:
+def seeded_invite_code(api_sessions) -> InviteCode:
     """Insert an unused InviteCode and return it."""
     import asyncio
 
-    session_factory = _override_admin_db
-
     async def _create():
-        async with session_factory() as session:
+        async with api_sessions() as session:
             code = InviteCode(
                 code="TEST-CODE-123",
                 created_by="admin-1",
@@ -495,8 +439,8 @@ class TestInviteByEmail:
         all_codes = [c["code"] for c in list_resp.json()["codes"]]
         assert code in all_codes
 
-    def test_invite_code_note_contains_email(self, client: TestClient):
-        """The created invite code's note should reference the invited email."""
+    def test_invite_code_note_does_not_retain_recipient(self, client: TestClient):
+        """A manual note is preserved without copying the recipient into it."""
         with patch.object(admin_module, "send_invitation_email", new=AsyncMock(return_value=True)):
             invite_resp = client.post(
                 "/api/v1/admin/invite",
@@ -507,7 +451,7 @@ class TestInviteByEmail:
         list_resp = client.get("/api/v1/admin/invite-codes")
         matching = [c for c in list_resp.json()["codes"] if c["code"] == code_value]
         assert len(matching) == 1
-        assert "noted@example.com" in matching[0]["note"]
+        assert "noted@example.com" not in matching[0]["note"]
         assert "VIP" in matching[0]["note"]
 
     def test_invite_email_failure_still_creates_code(self, client: TestClient):
@@ -569,7 +513,7 @@ class TestInviteByEmail:
         call_args = mock_send.call_args
         assert call_args[0][0] == "verify@example.com"
         assert isinstance(call_args[0][1], str)  # invite code
-        assert call_args[1]["invited_by"] == "admin@test.com"
+        assert "invited_by" not in call_args[1]
 
 
 class TestAdminAuthGuard:

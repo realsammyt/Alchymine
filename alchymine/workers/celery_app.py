@@ -10,8 +10,15 @@ Configuration is loaded from environment variables:
 
 from __future__ import annotations
 
+import logging
+
 from celery import Celery
-from celery.signals import worker_init, worker_ready
+from celery.signals import (
+    after_setup_logger,
+    after_setup_task_logger,
+    worker_init,
+    worker_ready,
+)
 
 from alchymine.config import get_settings
 
@@ -67,9 +74,9 @@ celery_app.autodiscover_tasks(["alchymine.workers"])
 def _verify_encryption_key(**_kwargs: object) -> None:
     """Stop the worker before it accepts a task it cannot decrypt.
 
-    Report generation reads the profile columns and writes the report body,
-    all of them encrypted, so a worker without a usable key fails every job
-    it picks up and marks each one failed after doing the paid LLM work.
+    Report generation reads encrypted report input/profile columns and writes
+    encrypted report/PDF bodies, so a worker without a usable key fails every
+    job it picks up instead of doing useful work.
 
     ``SystemExit`` rather than a plain raise: Celery's ``Signal.send``
     catches ``Exception`` from every receiver and only logs it (see
@@ -83,6 +90,46 @@ def _verify_encryption_key(**_kwargs: object) -> None:
         verify_encryption_key()
     except EncryptionKeyError as exc:
         raise SystemExit(str(exc)) from exc
+
+
+def _attach_sql_safe_filter(target: logging.Logger | None) -> None:
+    """Attach ``SQLSafeLogFilter`` idempotently to *target* and its handlers.
+
+    Attaching to handlers (as well as the logger itself) is what protects
+    records propagated from child loggers such as ``alchymine.workers.tasks``,
+    ``alchymine.llm.ledger``, ``sqlalchemy.engine``, and ``celery.app.trace``
+    (#274).
+    """
+    if target is None:
+        return
+
+    from alchymine.api.middleware import SQLSafeLogFilter
+
+    if not any(isinstance(flt, SQLSafeLogFilter) for flt in target.filters):
+        target.addFilter(SQLSafeLogFilter())
+    for handler in target.handlers:
+        if not any(isinstance(flt, SQLSafeLogFilter) for flt in handler.filters):
+            handler.addFilter(SQLSafeLogFilter())
+
+
+@after_setup_logger.connect
+def _install_worker_log_filter(
+    logger: logging.Logger | None = None,
+    **_kwargs: object,
+) -> None:
+    """Scrub SQL statement/bind parameters from Celery worker logs (#274)."""
+    _attach_sql_safe_filter(logger)
+    _attach_sql_safe_filter(logging.getLogger())
+
+
+@after_setup_task_logger.connect
+def _install_task_log_filter(
+    logger: logging.Logger | None = None,
+    **_kwargs: object,
+) -> None:
+    """Scrub SQL statement/bind parameters from Celery task logs (#274)."""
+    _attach_sql_safe_filter(logger)
+    _attach_sql_safe_filter(logging.getLogger())
 
 
 @worker_ready.connect

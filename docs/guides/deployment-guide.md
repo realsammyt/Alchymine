@@ -1,9 +1,8 @@
-# Alchymine — Production Deployment Guide
+# Alchymine production deployment guide
 
-Complete step-by-step instructions for deploying Alchymine to DigitalOcean with
-Cloudflare CDN/DDoS protection and Namecheap domain management.
+Use this guide for a new DigitalOcean installation. For an existing server, start with the [release and recovery checklist](../operations/purpose-release.md).
 
-**Architecture:**
+**Architecture**
 
 ```
 User → Cloudflare (CDN + DDoS + SSL edge) → DigitalOcean Droplet → Docker Stack
@@ -12,7 +11,7 @@ User → Cloudflare (CDN + DDoS + SSL edge) → DigitalOcean Droplet → Docker 
     Free tier                              PostgreSQL / Redis / Celery
 ```
 
-**Estimated cost:** $12-24/mo (DigitalOcean) + free (Cloudflare) + ~$10/yr (domain)
+Confirm current hosting and domain rates with your providers. Include backup storage, mail and per-use model costs in the [owner budget](../operations/growth.md#test-whether-the-offer-can-pay-for-itself).
 
 ---
 
@@ -96,9 +95,7 @@ Copy the output — you'll paste it into DigitalOcean.
 3. Click **Create Droplet**
 4. **Copy the IP address** shown after creation (e.g., `164.92.xxx.xxx`)
 
-> **Why this size?** Alchymine runs 7 Docker containers. The 4GB droplet gives
-> comfortable headroom. You can start with 2GB and resize later via the
-> DigitalOcean dashboard (takes ~1 minute, requires a brief reboot).
+> The rollout briefly runs two copies of the API and web server. Check available RAM, swap and disk before each release.
 
 ### Enable Backups (Recommended)
 
@@ -185,7 +182,9 @@ Replace `164.92.xxx.xxx` with your actual DigitalOcean droplet IP.
 - **DNS only (grey cloud)**: Traffic goes direct to your server — no Cloudflare
   benefits
 
-**Always keep the orange cloud ON for production.**
+This hosted setup uses the orange cloud. Before release, compare every `set_real_ip_from` entry in [nginx.conf](../../infrastructure/nginx/nginx.conf) with [Cloudflare’s current IPv4 and IPv6 ranges](https://www.cloudflare.com/ips/). Update both address families together and test the resulting configuration. Only these peer networks can supply the visitor address for rate limiting. Direct visitors keep their connection address. nginx passes one address to the API and omits addresses and raw paths from its normal access log. See [nginx real IP handling](https://nginx.org/en/docs/http/ngx_http_realip_module.html).
+
+Restrict public origin traffic on 80 and 443 to the reviewed proxy ranges at the provider firewall after testing certificate renewal and health checks. Preserve a separate route for authorized SSH access. The proxy networks are shared. A visitor header cannot authenticate requests to your zone. Review [Cloudflare’s origin protection guidance](https://developers.cloudflare.com/support/troubleshooting/restoring-visitor-ips/restoring-original-visitor-ips/) and consider a dedicated zone or hostname client certificate. Check that two independent visitors can use the app and a direct request cannot choose its own rate-limit key.
 
 ### Important: SSL Mode
 
@@ -203,13 +202,10 @@ Replace `164.92.xxx.xxx` with your actual DigitalOcean droplet IP.
 
 **Time: 2 minutes**
 
-From your local terminal:
+First read the server host fingerprint from the provider’s trusted console as described in [the deployment secrets section](#deployment-secrets). From your local terminal, connect using the address assigned to this server. Accept a new key only if the algorithm and SHA256 fingerprint match. Investigate a mismatch from the provider console before connecting.
 
 ```bash
-# SSH into your droplet (replace with your IP)
-ssh root@164.92.xxx.xxx
-
-# If you get a fingerprint prompt, type "yes"
+ssh root@YOUR_SERVER_ADDRESS
 ```
 
 ### First-time connection checklist
@@ -232,48 +228,41 @@ You should see Ubuntu 22.04 with the RAM/disk you selected.
 
 ## Step 7: Run the Deployment Script
 
-**Time: 15-25 minutes (mostly Docker image builds)**
+**Fresh Ubuntu host only.** On an existing installation, use the [release and recovery checklist](../operations/purpose-release.md). Replacing encryption keys would make stored records unreadable. This installer updates packages and firewall rules, installs Docker and grants Docker access to the deploy user. [Docker documents the resulting host privileges](https://docs.docker.com/engine/install/linux-postinstall/). Keep that account and its keys private.
 
-### Option A: One-line install (easiest)
-
-```bash
-# Clone and run
-git clone https://github.com/realsammyt/Alchymine.git
-cd Alchymine
-bash infrastructure/scripts/deploy-digitalocean.sh
-```
-
-### Option B: If you already uploaded/cloned the repo
+Use a console you trust. Confirm the host is dedicated to this installation, SSH uses port 22, both DNS names resolve here and ports 80 and 443 can reach the host. Keep a working key-based login open. Start from a separate source directory as root on the fresh host. Set `REVIEWED_COMMIT` to the full 40-character commit ID of a published, reviewed revision with green CI.
 
 ```bash
-cd /path/to/Alchymine
-bash infrastructure/scripts/deploy-digitalocean.sh
+(
+  set -eu
+  [[ ${REVIEWED_COMMIT:?Set the reviewed commit ID} =~ ^[a-f0-9]{40}$ ]]
+  git clone https://github.com/realsammyt/Alchymine.git /root/alchymine-installer
+  cd /root/alchymine-installer
+  git switch --detach "$REVIEWED_COMMIT"
+  test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
+  less infrastructure/scripts/deploy-digitalocean.sh
+  bash infrastructure/scripts/deploy-digitalocean.sh
+)
 ```
 
-### What the script will ask you
+Supply the bare domain, certificate and feedback contact, verified Resend sender and Resend key. A model-provider key is optional. Check the revision printed before confirming. The script installs a Git archive into a new `/home/alchymine/Alchymine`, generates distinct credentials, obtains the certificate, builds the services, starts the stores, runs migrations, checks service health and configures daily backups. It refuses to replace an existing installation. If setup stops after creating files, preserve them and investigate the failing step. Never rerun it against existing data.
 
+Store the encryption key separately from the backups. Check the saved `.env.production` file permissions without printing it. Use the matching [backup and restore drill](../operations/report-backups.md) before onboarding anyone.
+
+### First administrator
+
+After the services are healthy, use an interactive shell as the deploy user. This command is for a database with no accounts.
+
+```bash
+su - alchymine
+cd ~/Alchymine
+docker compose --env-file .env.production \
+  -f infrastructure/docker-compose.yml \
+  -f infrastructure/docker-compose.prod.yml \
+  exec api python -m alchymine.cli.bootstrap_admin --initialize
 ```
-Enter your domain name (e.g., alchymine.com): alchymine.com
-Enter your email for SSL certificates and alerts: you@example.com
-Enter your Anthropic API key (sk-ant-...): sk-ant-api03-your-key-here
-```
 
-### What the script does (10 steps)
-
-| Step  | What                                               | Time       |
-| ----- | -------------------------------------------------- | ---------- |
-| 1/10  | Updates Ubuntu packages                            | ~1 min     |
-| 2/10  | Installs Docker Engine + Compose                   | ~2 min     |
-| 3/10  | Configures UFW firewall (SSH + HTTP + HTTPS only)  | ~10 sec    |
-| 4/10  | Sets up fail2ban (SSH brute force protection)      | ~10 sec    |
-| 5/10  | Creates non-root deploy user + clones repo         | ~30 sec    |
-| 6/10  | Generates cryptographic secrets (.env.production)  | ~5 sec     |
-| 7/10  | Obtains Let's Encrypt SSL certificate              | ~1 min     |
-| 8/10  | Builds Docker images + starts all services         | ~10-20 min |
-| 9/10  | Configures daily automated database backups (3 AM) | ~5 sec     |
-| 10/10 | Enables unattended security updates                | ~10 sec    |
-
-When complete, you'll see a full summary of everything that's running.
+Follow the private prompts. Sign in over HTTPS and verify access to `/admin/growth`. Use the admin tools for invitations. Never seed a public setup code or pass a password as a command argument. On an existing installation, verify account ownership independently before using the separate operator promotion workflow. The `ADMIN_EMAIL` setting alone does not grant access.
 
 ---
 
@@ -342,422 +331,89 @@ Create these rules in **Rules → Page Rules**:
 
 ## Step 9: Verify Everything Works
 
-**Time: 5 minutes**
-
-### From your local machine
+Replace `yourdomain.com` with the installed origin. Verify the browser shows the expected certificate and that an anonymous visitor can make a free plan. Do not use real personal material in a test.
 
 ```bash
-# Check HTTPS is working
-curl -I https://yourdomain.com
-
-# Expected: HTTP/2 200, with cf-ray header (proves Cloudflare is active)
-# Look for:
-#   server: cloudflare
-#   cf-ray: xxxxx-IAD
-#   strict-transport-security: max-age=...
-
-# Check API health
-curl https://yourdomain.com/api/health
-
-# Expected: {"status": "ok"} or similar JSON response
-
-# Check that HTTP redirects to HTTPS
-curl -I http://yourdomain.com
-# Expected: 301/302 redirect to https://
+curl -fsSI https://yourdomain.com/
+curl -fsS https://yourdomain.com/api/v1/auth/refresh/session
+curl -fsS https://yourdomain.com/sitemap.xml
+curl -sSI http://yourdomain.com/
 ```
 
-### From your browser
+The session response without credentials is JSON `null`. Check the HTTP redirect ends at the intended HTTPS host. Inspect the caching rules at the edge. Keep API responses, authentication, admin pages, dynamic pages, private downloads and session-bearing requests out of shared caches. Limit long-lived caching to content-addressed assets under `/_next/static/`. See [Cloudflare cache settings](https://developers.cloudflare.com/cache/how-to/cache-rules/settings/).
 
-1. Visit `https://yourdomain.com` — you should see the Alchymine app
-2. Open DevTools (F12) → Network tab → reload the page
-   - Look for `cf-cache-status: HIT` on static assets (means Cloudflare CDN is working)
-   - Look for the green lock icon (valid SSL)
-
-### On the server
+From the host check both upstreams. These commands need no public database or API port.
 
 ```bash
-# SSH into server
-ssh root@164.92.xxx.xxx
-
-# Switch to deploy user
-su - alchymine
-cd ~/Alchymine/infrastructure
-
-# Check all services are healthy
-docker compose -f docker-compose.yml -f docker-compose.prod.yml ps
-
-# Expected output — all services should show "healthy":
-#   alchymine-api      running (healthy)
-#   alchymine-web      running (healthy)
-#   alchymine-worker   running (healthy)
-#   alchymine-db       running (healthy)
-#   alchymine-redis    running (healthy)
-#   alchymine-nginx    running (healthy)
-#   alchymine-certbot  running
-
-# View live logs
-docker compose -f docker-compose.yml -f docker-compose.prod.yml logs -f --tail=50
+docker ps --filter name=alchymine- --format '{{.Names}} {{.Status}}'
+docker exec alchymine-api python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).status)"
+docker exec alchymine-web node -e "require('http').get('http://127.0.0.1:3000/api/health', r => console.log(r.statusCode))"
+docker exec alchymine-nginx nginx -t
 ```
-
----
 
 ## Step 10: Post-Launch Checklist
 
-Run through this checklist after your first successful deployment.
-
-### Security
-
-- [ ] SSH key-only access (password auth disabled)
-- [ ] UFW firewall active (only 22, 80, 443)
-- [ ] fail2ban running (`sudo fail2ban-client status sshd`)
-- [ ] `.env.production` has chmod 600
-- [ ] All secrets are unique (not default values)
-- [ ] Cloudflare SSL set to Full (strict)
-- [ ] HSTS enabled in Cloudflare
-- [ ] DigitalOcean droplet backups enabled
-
-### Performance
-
-- [ ] Cloudflare CDN active (orange cloud on DNS records)
-- [ ] Static assets showing `cf-cache-status: HIT` in browser DevTools
-- [ ] Brotli compression enabled in Cloudflare
-- [ ] Nginx gzip compression active (fallback for non-Cloudflare requests)
-
-### Monitoring
-
-- [ ] Set up DigitalOcean Monitoring (free):
-  - Droplet → Graphs → Enable advanced monitoring
-  - Set alerts for CPU > 80%, Disk > 90%, Memory > 90%
-- [ ] Set up Cloudflare notifications:
-  - Notifications → Create → DDoS attack alerts
-  - Notifications → Create → SSL certificate expiration
-
-### Backups
-
-- [ ] Automated database backup cron running (`crontab -l` as alchymine user)
-- [ ] DigitalOcean weekly snapshots enabled
-- [ ] Test a backup/restore cycle:
-
-  ```bash
-  # Create manual backup
-  bash infrastructure/scripts/backup-db.sh ./backups
-
-  # Verify backup file exists and has content
-  ls -la ./backups/
-  ```
+- [ ] Review firewall rules, DNS, certificate renewal and SSH key access from a second session. Check `.env.production` has mode 0600.
+- [ ] Verify owner access and the invitation and recovery paths using approved test addresses. Check the feedback inbox and `/admin/feedback`.
+- [ ] Verify `crontab -l` as the deploy user and restore a backup into a fresh isolated database. Keep off-host copies encrypted and separate from the key.
+- [ ] Run the [release smoke checks](../operations/purpose-release.md#verification-and-queue-checks) and the [owner playbook](../operations/growth.md). Check load, disk, queue age and costs before adding users.
 
 ---
 
 ## Ongoing Maintenance
 
-### Automated Release Pipeline
+### Releases and recovery
 
-Alchymine uses a GitHub-based release pipeline for deployments. No manual SSH
-is required for routine deploys.
+The [release checklist](../operations/purpose-release.md) covers the preflight, migration order, queue checks and recovery commands. Read it before approving a stable release. The old worker cannot run the new ID-only messages. After a switch to a new writer, roll forward with compatible images.
 
-#### How it works
+A change on `main` can produce a draft. Review the exact revision, CI and release notes before publishing. The Release workflow builds the API, worker and web images, verifies their commit labels and runs a fresh PostgreSQL and Redis test with encrypted report delivery before production. The optional legacy PDF service no longer ships as a release image. A prerelease rehearses those checks without touching the droplet.
 
-```
-Merge PR to main
-  → CI runs (lint, test, build) ✅
-  → prepare-release.yml auto-creates a DRAFT GitHub Release
-      - Version bump detected from commit messages (feat → minor, fix → patch)
-      - Changelog generated from conventional commits
-  → You review the draft release on GitHub
-  → You click "Publish release"
-  → release.yml fires:
-      - Builds Docker images (api, web)
-      - Pushes to GHCR with semver tags
-      - SSHs into DigitalOcean droplet
-      - Pulls new images, restarts containers
-      - Verifies health endpoints
-  → Production updated ✅
-```
+### Deployment secrets
 
-#### Required GitHub Secrets
+Configure the `production` environment, restrict deployment refs and choose reviewers where available. See [GitHub deployment environments](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments). Store the connection details as environment secrets.
 
-Go to **GitHub → Settings → Secrets and variables → Actions → New repository secret**
-and add these three secrets:
+| Setting | Use |
+| --- | --- |
+| `DEPLOY_HOST` | Trusted server address |
+| `DEPLOY_USER` | The `alchymine` deploy account |
+| `DEPLOY_SSH_KEY` | Dedicated private key matching that account’s authorized public key |
+| `DEPLOY_SSH_PASSPHRASE` | The key passphrase if used |
+| `DEPLOY_HOST_FINGERPRINT` | The server host key fingerprint, including the `SHA256:` prefix |
 
-| Secret                  | Value                                       | How to get it                                                                                        |
-| ----------------------- | ------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `DEPLOY_HOST`           | Droplet IP address (e.g., `164.92.xxx.xxx`) | DigitalOcean dashboard → Droplets                                                                    |
-| `DEPLOY_USER`           | `alchymine`                                 | The deploy user created by `deploy-digitalocean.sh`                                                  |
-| `DEPLOY_SSH_KEY`        | Private SSH key (full PEM content)          | Generate with `ssh-keygen -t ed25519`, add public key to droplet's `~alchymine/.ssh/authorized_keys` |
-| `DEPLOY_SSH_PASSPHRASE` | Passphrase for the SSH key                  | The password you set when generating the key (if any)                                                |
+Read the fingerprint on the provider’s trusted console. For an Ed25519 host key use `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256`. Copy the fingerprint field only. Check which host key the server presents. Never substitute the user’s login key fingerprint. The [SSH action](https://github.com/appleboy/ssh-action/blob/v1.0.3/README.md) verifies the server identity. Investigate a mismatch independently before changing the pin.
 
-#### GitHub Environment (optional)
+Set the repository variable `NEXT_PUBLIC_SITE_URL` to the release’s lowercase HTTPS origin with no trailing slash. It defaults to `https://alchymine.com`. Match the host settings and [public downloads](../marketing/assets.md). Check the server can pull the tagged GHCR images. A separate domain also needs its own reviewed certificate and links.
 
-If you want an extra approval gate before deployment (beyond just publishing the
-release), create a GitHub Environment:
+### Read-only diagnosis
 
-1. Go to **GitHub → Settings → Environments → New environment**
-2. Name it `production`
-3. Enable **Required reviewers** (adds a manual approval step in the workflow)
+Run **Actions → Diagnose** on the default branch to read service health, the current upstream, memory and disk. It does not deploy code. Check the private release logs on the server if a rollout stalls. Never paste service logs, invite codes, request bodies, environment files or complete inspection output into Actions or an issue.
 
-The deploy job references `environment: production` — if the environment doesn't
-exist, GitHub creates it automatically with no protection rules.
+### Backups and certificates
 
-### Manual Deployment
+Follow [Report backups and restore drills](../operations/report-backups.md) for both backup and recovery checks. The old one-argument restore command is retired. On a setup using the default database name, first run `bash infrastructure/scripts/restore-db.sh --check "$ARCHIVE"`. A restore drill requires a separate, new `restore_` database and an isolated PostgreSQL instance.
 
-For emergency fixes or when the pipeline isn't available:
+Check certificate expiry at the origin as well as at the edge. Certbot checks renewals in its own container. After renewal, verify the new certificate files, test nginx and reload it to serve the new certificate. See [Certbot renewal guidance](https://eff-certbot.readthedocs.io/en/stable/using.html#renewing-certificates). Outside a release or recovery window, use the following from the host.
 
 ```bash
-# SSH in and switch to deploy user
-ssh root@your-server-ip
-su - alchymine
-cd ~/Alchymine
-
-# Fetch and checkout the release tag
-git fetch --tags
-git checkout v<version>
-
-# Pull images and restart
-cd infrastructure
-docker compose -f docker-compose.yml -f docker-compose.prod.yml pull
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --remove-orphans
-
-# Watch logs to make sure everything starts clean
-docker compose -f docker-compose.yml -f docker-compose.prod.yml logs -f --tail=20
+docker exec alchymine-nginx nginx -t && docker exec alchymine-nginx nginx -s reload
 ```
-
-### Viewing Logs
-
-```bash
-cd ~/Alchymine/infrastructure
-
-# All services
-docker compose -f docker-compose.yml -f docker-compose.prod.yml logs -f
-
-# Specific service
-docker compose -f docker-compose.yml -f docker-compose.prod.yml logs -f api
-docker compose -f docker-compose.yml -f docker-compose.prod.yml logs -f web
-docker compose -f docker-compose.yml -f docker-compose.prod.yml logs -f worker
-docker compose -f docker-compose.yml -f docker-compose.prod.yml logs -f nginx
-```
-
-### Database Backups
-
-```bash
-# Manual backup
-bash ~/Alchymine/infrastructure/scripts/backup-db.sh ~/Alchymine/backups
-
-# Restore from backup (careful — drops existing database!)
-bash ~/Alchymine/infrastructure/scripts/restore-db.sh ~/Alchymine/backups/alchymine_YYYYMMDD_HHMMSS.sql.gz
-
-# Check backup cron is running
-crontab -l
-```
-
-### SSL Certificate Renewal
-
-Handled automatically by the Certbot container (checks every 12 hours). To
-manually check or force renewal:
-
-```bash
-# Check cert expiry
-docker exec alchymine-certbot certbot certificates
-
-# Force renewal (if needed)
-docker exec alchymine-certbot certbot renew --force-renewal
-docker compose -f docker-compose.yml -f docker-compose.prod.yml restart nginx
-```
-
-### Upgrading the Droplet
-
-If you need more resources:
-
-1. Go to DigitalOcean → Droplet → **Resize**
-2. Choose the new plan (e.g., $24 → $48 for 8GB RAM)
-3. Select "Resize droplet" (keeps disk, just adds RAM/CPU)
-4. Wait ~1 minute for reboot
-5. SSH back in — everything restarts automatically (Docker services have `restart: always`)
-
----
 
 ## Troubleshooting
 
-### "502 Bad Gateway" from Cloudflare
+### HTTP 502 or an upstream that keeps restarting
 
-**Cause:** Your origin server (DigitalOcean) isn't responding.
+Check the route marker and the status of both temporary and permanent containers. Preserve the serving pair and any `nginx.conf.deploy-bak`. Use [the recovery steps](../operations/purpose-release.md#recovery) if a release is in flight. On a fresh installation, check the original build and migration, the required mail key, available memory and data-service health. Rebuilding over an unknown version can strand work.
 
-```bash
-# SSH in and check if services are running
-ssh root@your-server-ip
-su - alchymine
-cd ~/Alchymine/infrastructure
-docker compose -f docker-compose.yml -f docker-compose.prod.yml ps
+### Origin certificate errors
 
-# If services are down, restart them
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+Confirm DNS points to the right host, the certificate covers both names and the chain is current. Keep [Full (strict)](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full-strict/) enabled. The initial certificate script needs port 80 free. On an existing stack use the running Certbot service and its shared challenge directory.
 
-# Check logs for errors
-docker compose -f docker-compose.yml -f docker-compose.prod.yml logs --tail=50 api
-docker compose -f docker-compose.yml -f docker-compose.prod.yml logs --tail=50 nginx
-```
+### Disk pressure or a stalled queue
 
-### "SSL Handshake Failed" / Error 525
-
-**Cause:** Cloudflare can't establish SSL with your server.
-
-```bash
-# Check if SSL cert exists
-docker exec alchymine-nginx ls -la /etc/letsencrypt/live/
-
-# If missing, re-run SSL setup
-cd ~/Alchymine/infrastructure/scripts
-bash init-ssl.sh
-
-# Then restart nginx
-cd ~/Alchymine/infrastructure
-docker compose -f docker-compose.yml -f docker-compose.prod.yml restart nginx
-```
-
-Also verify Cloudflare SSL mode is "Full (strict)" not "Flexible".
-
-### Docker containers keep restarting
-
-```bash
-# Check which container is failing
-docker compose -f docker-compose.yml -f docker-compose.prod.yml ps
-
-# View its logs
-docker compose -f docker-compose.yml -f docker-compose.prod.yml logs --tail=100 <service-name>
-
-# Common causes:
-# - api: Missing .env.production values, database not ready
-# - web: Build failed, missing env vars
-# - db: Wrong password, disk full
-# - redis: Memory limit reached
-```
-
-### Can't SSH in
-
-```bash
-# If locked out, use DigitalOcean's web console:
-# Droplet → Access → Launch Recovery Console
-
-# Check if fail2ban blocked you
-sudo fail2ban-client status sshd
-
-# Unban your IP
-sudo fail2ban-client set sshd unbanip YOUR_IP_ADDRESS
-```
-
-### Database is full / disk space issues
-
-```bash
-# Check disk usage
-df -h
-
-# Check Docker disk usage
-docker system df
-
-# Clean up unused Docker images/volumes
-docker system prune -a --volumes
-# WARNING: This removes ALL stopped containers, unused images, and unnamed volumes.
-# Only run this if you're sure you don't need them.
-
-# Check backup directory size
-du -sh ~/Alchymine/backups/
-```
-
-### Cloudflare showing stale content
-
-```bash
-# Purge Cloudflare cache
-# Go to Cloudflare → Caching → Configuration → Purge Everything
-
-# Or purge specific URLs via API (if you have your zone ID):
-# curl -X POST "https://api.cloudflare.com/client/v4/zones/YOUR_ZONE_ID/purge_cache" \
-#   -H "Authorization: Bearer YOUR_API_TOKEN" \
-#   -H "Content-Type: application/json" \
-#   --data '{"purge_everything":true}'
-```
-
----
+Check `df -h`, `docker system df` and the [queue counts](../operations/purpose-release.md#verification-and-queue-checks). Verify off-host restore capability before changing retention. Never prune volumes or clear the broker as a troubleshooting step. Investigate stopped containers before removal. They may still belong to a release.
 
 ## Scaling Guide
 
-### When to upgrade
+Measure memory pressure, storage growth, queue age, worker concurrency and actual per-account delivery costs. Test a representative batch of reports and PDFs on an isolated copy. A host can serve ordinary visits and still run out of memory when Chromium renders a report or the temporary services start.
 
-| Symptom                         | Fix                                           |
-| ------------------------------- | --------------------------------------------- |
-| API responses > 500ms           | Upgrade droplet (more CPU) or add API workers |
-| Memory usage > 85% consistently | Upgrade to next droplet size                  |
-| Disk > 80%                      | Resize disk or clean old backups/images       |
-| 1000+ concurrent users          | Move to managed Kubernetes (DOKS)             |
-
-### Horizontal scaling path
-
-```
-Phase 1: Single droplet ($12-24/mo)
-  └── Everything on one machine, Docker Compose
-  └── Good for 0-1000 users
-
-Phase 2: Managed services ($50-100/mo)
-  └── Move PostgreSQL → DigitalOcean Managed Database ($15/mo)
-  └── Move Redis → DigitalOcean Managed Redis ($15/mo)
-  └── Keep app services on droplet
-  └── Good for 1000-5000 users
-
-Phase 3: Container orchestration ($100-300/mo)
-  └── Move to DigitalOcean Kubernetes (DOKS)
-  └── Separate API, worker, web into individual deployable services
-  └── Auto-scaling based on load
-  └── Good for 5000-50000+ users
-```
-
-### DigitalOcean Managed Database (Phase 2)
-
-When you're ready to separate the database:
-
-1. Go to DigitalOcean → **Databases → Create**
-2. Choose PostgreSQL 15, same region as droplet
-3. $15/mo for 1 GB RAM / 1 vCPU / 10 GB storage
-4. Update `.env.production` DATABASE_URL to the managed DB connection string
-5. Remove the `db` service from docker-compose
-6. Restart the stack
-
-This gives you automatic backups, failover, and connection pooling without
-managing PostgreSQL yourself.
-
----
-
-## Quick Reference Card
-
-```
-┌──────────────────────────────────────────────────────────────┐
-│                    ALCHYMINE DEPLOYMENT                      │
-├──────────────────────────────────────────────────────────────┤
-│                                                              │
-│  Domain registrar:  namecheap.com                            │
-│  DNS + CDN:         cloudflare.com (Free tier)               │
-│  Server:            digitalocean.com ($12-24/mo)             │
-│                                                              │
-│  SSH:        ssh root@YOUR_IP                                │
-│  Deploy user: su - alchymine                                 │
-│  App dir:    ~/Alchymine                                     │
-│  Infra dir:  ~/Alchymine/infrastructure                      │
-│                                                              │
-│  Start:      docker compose -f docker-compose.yml            │
-│              -f docker-compose.prod.yml up -d                │
-│                                                              │
-│  Stop:       docker compose -f docker-compose.yml            │
-│              -f docker-compose.prod.yml down                 │
-│                                                              │
-│  Logs:       docker compose -f docker-compose.yml            │
-│              -f docker-compose.prod.yml logs -f              │
-│                                                              │
-│  Status:     docker compose -f docker-compose.yml            │
-│              -f docker-compose.prod.yml ps                   │
-│                                                              │
-│  Backup:     bash infrastructure/scripts/backup-db.sh        │
-│              ./backups                                        │
-│                                                              │
-│  SSL:        Automatic (Certbot checks every 12h)            │
-│  Updates:    Automatic (unattended-upgrades)                  │
-│  Backups:    Automatic (daily at 3 AM)                        │
-│                                                              │
-└──────────────────────────────────────────────────────────────┘
-```
+Keep at least the rollout headroom in the [release preflight](../operations/purpose-release.md#before-approving-a-release). If growth requires a managed database or broker, plan and test a separate migration. Compose constructs its connection URLs from service names and credentials. Changing a single URL in the environment file does not move the stores. Rehearse key recovery, job draining, access controls and failure recovery before cutover.

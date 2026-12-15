@@ -16,6 +16,7 @@
  * only way to reach the branch from outside.
  */
 
+import { StrictMode } from "react";
 import { act, renderHook, waitFor } from "@testing-library/react";
 
 import { useApi } from "../useApi";
@@ -278,5 +279,122 @@ describe("useApi", () => {
     });
 
     await waitFor(() => expect(result.current.data).toBe("second"));
+  });
+
+  it("retires in-flight requests and removes data when a signed-in read is disabled", async () => {
+    const pending = deferred<string>();
+    const fetcher = jest.fn().mockResolvedValueOnce("member only").mockReturnValue(pending.promise);
+    const { rerender, result } = renderHook(
+      ({ signedIn }) => useApi(signedIn ? fetcher : null, [signedIn]),
+      { initialProps: { signedIn: true } },
+    );
+    await waitFor(() => expect(result.current.data).toBe("member only"));
+    act(() => result.current.refetch());
+    rerender({ signedIn: false });
+    await act(async () => pending.reject(new DOMException("Aborted", "AbortError")));
+    expect(result.current).toMatchObject({ loading: false, error: null, data: null });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it("a manual retry after giving up has its own single automatic retry", async () => {
+    const attempts = Array.from({ length: 3 }, () => deferred<string>());
+    const fetcher = jest.fn().mockReturnValueOnce(attempts[0].promise)
+      .mockReturnValueOnce(attempts[1].promise).mockReturnValueOnce(attempts[2].promise)
+      .mockResolvedValueOnce("recovered");
+    const { result } = renderHook(() => useApi(fetcher, []));
+    for (const [index, attempt] of attempts.entries()) {
+      await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(index + 1));
+      await act(async () => {
+        controllers[index].abort();
+        attempt.reject(new DOMException("Aborted", "AbortError"));
+      });
+      if (index === 1) {
+        expect(result.current.error).toMatch(/interrupted/i);
+        act(() => result.current.refetch());
+      }
+    }
+    await waitFor(() => expect(result.current.data).toBe("recovered"));
+    expect(fetcher).toHaveBeenCalledTimes(4);
+  });
+
+  it("under StrictMode, cleanup of attempt 1 does not abort attempt 2 or spend the retry budget (#329)", async () => {
+    const attempts: ReturnType<typeof deferred<string>>[] = [];
+    const fetcher = jest.fn().mockImplementation((signal: AbortSignal) => {
+      const next = deferred<string>();
+      attempts.push(next);
+      signal.addEventListener(
+        "abort",
+        () => next.reject(new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+      return next.promise;
+    });
+
+    const { result } = renderHook(() => useApi(fetcher, ["2026-08-19"]), {
+      wrapper: StrictMode,
+    });
+
+    await waitFor(() => expect(controllers).toHaveLength(2));
+    // StrictMode aborted attempt 1 on cleanup; attempt 2 must still be live.
+    expect(controllers[0].signal.aborted).toBe(true);
+    expect(controllers[1].signal.aborted).toBe(false);
+
+    // Let attempt 1's AbortError rejection drain. It is already superseded by
+    // attempt 2, so it must not bump trigger or abort attempt 2.
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(controllers[1].signal.aborted).toBe(false);
+
+    await act(async () => {
+      attempts[1].resolve("hydrated log");
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.data).toBe("hydrated log");
+    expect(result.current.error).toBeNull();
+  });
+
+  it("under StrictMode, the remount attempt keeps its full bounded retry budget (#329)", async () => {
+    const attempts: ReturnType<typeof deferred<string>>[] = [];
+    const fetcher = jest.fn().mockImplementation((signal: AbortSignal) => {
+      const next = deferred<string>();
+      attempts.push(next);
+      signal.addEventListener(
+        "abort",
+        () => next.reject(new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+      return next.promise;
+    });
+
+    const { result } = renderHook(() => useApi(fetcher, ["2026-08-19"]), {
+      wrapper: StrictMode,
+    });
+
+    await waitFor(() => expect(controllers).toHaveLength(2));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // If attempt 2 itself strands, the retry budget must still be unspent, so
+    // a 3rd attempt runs rather than giving up immediately.
+    await act(async () => {
+      controllers[1].abort();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3));
+    await act(async () => {
+      attempts[2].resolve("recovered on retry");
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.data).toBe("recovered on retry");
+    expect(result.current.error).toBeNull();
   });
 });

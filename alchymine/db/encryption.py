@@ -30,7 +30,7 @@ import os
 from typing import Any
 
 from cryptography.fernet import Fernet
-from sqlalchemy import String, Text, TypeDecorator
+from sqlalchemy import JSON, LargeBinary, String, Text, TypeDecorator
 
 # ─── Key Management ─────────────────────────────────────────────────────
 
@@ -204,6 +204,62 @@ class EncryptedJSON(TypeDecorator):
             return None
         json_str = decrypt_value(value)
         return json.loads(json_str)
+
+
+# ─── Columns that held plaintext before they were encrypted ─────────────
+#
+# These keep the column's SQL type, so no migration or backfill: new writes
+# are Fernet tokens and historical rows read back unchanged. Every token
+# starts with this (version byte 0x80, then a 64-bit timestamp whose high
+# bytes stay zero until 2106); report prose, JSON objects and %PDF bytes
+# never do. A token that will not decrypt raises instead of reaching a
+# caller as ciphertext.
+_TOKEN_PREFIX = "gAAAAA"  # noqa: S105 — the public Fernet header, not a secret
+
+
+class EncryptedTextCompat(EncryptedString):
+    """``EncryptedString`` that still reads rows written in plaintext."""
+
+    cache_ok = True
+
+    def process_result_value(self, value: str | None, dialect: Any) -> str | None:
+        if value is None or not value.startswith(_TOKEN_PREFIX):
+            return value
+        return decrypt_value(value)
+
+
+class EncryptedJSONCompat(TypeDecorator):
+    """``EncryptedJSON`` kept in a JSON column as a JSON string token.
+
+    Rows written before encryption hold a plain JSON object and read as-is.
+    """
+
+    impl = JSON
+    cache_ok = True
+    hashable = False  # as JSON: historical rows return dicts
+
+    def process_bind_param(self, value: Any | None, dialect: Any) -> str | None:
+        return None if value is None else encrypt_value(json.dumps(value, default=str))
+
+    def process_result_value(self, value: Any | None, dialect: Any) -> Any | None:
+        if isinstance(value, str) and value.startswith(_TOKEN_PREFIX):
+            return json.loads(decrypt_value(value))
+        return value
+
+
+class EncryptedBytesCompat(TypeDecorator):
+    """Encrypted bytes in a binary column; rows written in the clear read as-is."""
+
+    impl = LargeBinary
+    cache_ok = True
+
+    def process_bind_param(self, value: bytes | None, dialect: Any) -> bytes | None:
+        return None if value is None else _get_fernet().encrypt(value)
+
+    def process_result_value(self, value: bytes | None, dialect: Any) -> bytes | None:
+        if value is None or not value.startswith(_TOKEN_PREFIX.encode()):
+            return value
+        return _get_fernet().decrypt(value)
 
 
 class StringEncryptedString(TypeDecorator):

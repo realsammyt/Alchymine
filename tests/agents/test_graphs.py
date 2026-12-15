@@ -604,6 +604,22 @@ class TestCreativeGraphTransitions:
 
         assert result["results"]["strengths"] == ["fluency", "flexibility"]
 
+    def test_creative_questions_preserve_sensory_mode_and_peak(self) -> None:
+        state = _make_initial_state(
+            request_data={
+                "assessment_responses": {
+                    "dna_structure_1": 0.25,
+                    "primary_sensory_mode": "musical",
+                    "creative_peak": "evening",
+                }
+            }
+        )
+        result = build_creative_graph(include_quality_gate=False).invoke(state)
+        dna = result["results"]["creative_dna"]
+        assert dna["structure_vs_improvisation"] == 0.25
+        assert dna["primary_sensory_mode"] == "musical"
+        assert dna["creative_peak"] == "evening"
+
     def test_error_when_no_data(self) -> None:
         """Empty request results in error status when engines unavailable."""
         state = _make_initial_state(request_data={})

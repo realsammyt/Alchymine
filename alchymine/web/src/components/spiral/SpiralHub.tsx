@@ -367,8 +367,8 @@ export default function SpiralHub() {
         </h1>
         <hr className="rule-gold my-4 max-w-[60px] mx-auto" />
         <p className="font-body text-text/40 max-w-[560px] mx-auto text-sm leading-relaxed">
-          Choose what matters most to you right now, and we will guide you to
-          the highest-leverage system for your growth.
+          Choose what matters to you today. Try a purpose experiment or see
+          which tools fit your intention.
         </p>
       </div>
 
@@ -385,6 +385,19 @@ export default function SpiralHub() {
         </h2>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
           {GUIDED_INTENTIONS.map(({ key, label, icon }) => {
+            if (key === "find-purpose") {
+              return (
+                <Link
+                  key={key}
+                  href="/purpose"
+                  data-testid="intention-find-purpose"
+                  className="touch-target flex items-center gap-3 px-4 py-3.5 rounded-xl bg-primary/10 border border-primary/60 text-primary-light font-medium text-sm hover:bg-primary/20 focus-visible:ring-2 focus-visible:ring-primary"
+                >
+                  <span aria-hidden="true" className="text-xl">{icon}</span>
+                  {label}
+                </Link>
+              );
+            }
             const isSelected = selectedIntention === key;
             return (
               <button

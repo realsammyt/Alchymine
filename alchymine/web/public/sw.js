@@ -1,90 +1,59 @@
 /**
- * Alchymine Service Worker — PWA offline support and caching.
- *
- * Strategy:
- * - App shell (HTML, CSS, JS): Cache-first with network fallback
- * - API calls: Network-first with cache fallback
- * - Images/fonts: Cache-first with long TTL
+ * A cookie-authenticated request does not need an Authorization header.
+ * Only allow immutable framework assets in this shared browser cache.
+ * A member's HTML, API responses and Next route data always use the network.
  */
+const CACHE_NAME = "alchymine-static-v2";
 
-const CACHE_NAME = "alchymine-v1";
-const APP_SHELL_URLS = ["/", "/discover/intake"];
-
-// Install: pre-cache app shell
 self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(APP_SHELL_URLS);
-    }),
-  );
-  self.skipWaiting();
+  event.waitUntil(self.skipWaiting());
 });
 
-// Activate: clean old caches
 self.addEventListener("activate", (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) => {
-      return Promise.all(
-        keys
-          .filter((key) => key !== CACHE_NAME)
-          .map((key) => caches.delete(key)),
-      );
-    }),
-  );
-  self.clients.claim();
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys
+      .filter((key) => key.startsWith("alchymine-") && key !== CACHE_NAME)
+      .map((key) => caches.delete(key)));
+    await self.clients.claim();
+  })());
 });
 
-// Fetch: network-first for API, cache-first for assets
 self.addEventListener("fetch", (event) => {
-  const url = new URL(event.request.url);
+  const request = event.request;
+  const url = new URL(request.url);
+  if (
+    request.method !== "GET" ||
+    url.origin !== self.location.origin ||
+    !url.pathname.startsWith("/_next/static/") ||
+    url.search ||
+    !["style", "script", "font", "image"].includes(request.destination) ||
+    request.headers.has("Authorization")
+  ) return;
 
-  // API calls: network-first
-  if (url.pathname.startsWith("/api/")) {
-    event.respondWith(
-      fetch(event.request)
-        .then((response) => {
-          const clone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => {
-            // Only cache unauthenticated GET responses
-            if (
-              event.request.method === "GET" &&
-              !event.request.headers.get("Authorization")
-            ) {
-              cache.put(event.request, clone);
-            }
-          });
-          return response;
-        })
-        .catch(() => caches.match(event.request)),
-    );
-    return;
-  }
+  event.respondWith((async () => {
+    const cache = await caches.open(CACHE_NAME).catch(() => null);
+    if (!cache) return fetch(request);
+    const cached = await cache.match(request).catch(() => undefined);
+    if (cached) return cached;
 
-  // Everything else: cache-first
-  event.respondWith(
-    caches.match(event.request).then((cached) => {
-      return (
-        cached ||
-        fetch(event.request).then((response) => {
-          const clone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => {
-            cache.put(event.request, clone);
-          });
-          return response;
-        })
-      );
-    }),
-  );
+    const response = await fetch(request);
+    const policy = response.headers.get("Cache-Control") || "";
+    if (response.ok && !response.redirected && /\bimmutable\b/i.test(policy) &&
+        !/\b(no-store|private|no-cache)\b/i.test(policy)) {
+      await cache.put(request, response.clone()).catch(() => undefined);
+    }
+    return response;
+  })());
 });
-
 // Push notification handler
 self.addEventListener("push", (event) => {
   const data = event.data?.json() ?? {};
   const title = data.title || "Alchymine";
   const options = {
     body: data.body || "Time for your daily practice",
-    icon: "/icons/icon-192x192.png",
-    badge: "/icons/icon-192x192.png",
+    icon: "/icon-192.png",
+    badge: "/icon-192.png",
     tag: data.tag || "alchymine-reminder",
     data: { url: data.url || "/" },
   };
@@ -97,13 +66,17 @@ self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const rawUrl = event.notification.data?.url || "/";
   // Only allow same-origin URLs
-  const targetUrl = rawUrl.startsWith("/")
-    ? new URL(rawUrl, self.location.origin).href
-    : self.location.origin + "/";
+  let targetUrl = self.location.origin + "/";
+  try {
+    const target = new URL(rawUrl, self.location.origin);
+    if (target.origin === self.location.origin) targetUrl = target.href;
+  } catch {
+    // An invalid destination opens the home page.
+  }
   event.waitUntil(
     self.clients.matchAll({ type: "window" }).then((clients) => {
       for (const client of clients) {
-        if (client.url.includes(targetUrl) && "focus" in client) {
+        if (client.url === targetUrl && "focus" in client) {
           return client.focus();
         }
       }

@@ -64,7 +64,9 @@ RUN apt-get update && \
 
 # Upgrade system-level setuptools/wheel to fix vendored vulnerabilities
 # (must run BEFORE venv copy so pip targets /usr/local/lib, not the venv)
-RUN pip install --no-cache-dir --upgrade pip setuptools wheel
+# ensurepip's bundled wheels are never used at runtime and carry old setuptools.
+RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
+    rm -rf /usr/local/lib/python3.11/ensurepip/_bundled
 
 # Copy virtual environment from builder
 COPY --from=builder /opt/venv /opt/venv
@@ -87,7 +89,12 @@ COPY alchymine/ ./alchymine/
 COPY pyproject.toml README.md alembic.ini ./
 
 # Install the project in the venv (editable-like, just the package reference)
-RUN pip install --no-cache-dir --no-deps -e .
+# Runtime never installs packages. Remove both pip installations and their
+# vendored dependencies once the last package has been installed.
+RUN pip install --no-cache-dir --no-deps -e . && \
+    python -m pip check && \
+    python -m pip uninstall --yes pip && \
+    /usr/local/bin/python -m pip uninstall --yes pip
 
 # Set ownership
 RUN chown -R alchymine:alchymine /app

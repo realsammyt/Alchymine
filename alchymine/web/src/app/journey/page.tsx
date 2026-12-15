@@ -7,6 +7,7 @@ import ApiStateView from "@/components/shared/ApiStateView";
 import JourneyBalance from "@/components/journey/JourneyBalance";
 import JourneyChart from "@/components/journey/JourneyChart";
 import JourneyEmpty from "@/components/journey/JourneyEmpty";
+import PurposeCard from "@/components/purpose/PurposeCard";
 import { useApi } from "@/lib/useApi";
 import { anchorDayLabel, localDayKey, parseDayKey } from "@/lib/localDay";
 import {
@@ -80,6 +81,8 @@ function JourneyBody() {
             Back to dashboard
           </Link>
         </header>
+
+        <PurposeCard surface="journey" />
 
         {/* Three windows, one choice: a radio group rather than three
             buttons, so arrow keys move between them and the current

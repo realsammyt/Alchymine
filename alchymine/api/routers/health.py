@@ -38,7 +38,7 @@ async def health_check() -> dict | JSONResponse:
         async with engine.connect() as conn:
             await conn.execute(text("SELECT 1"))
     except Exception as exc:
-        logger.warning("Health check: DB unavailable: %s", exc)
+        logger.warning("Health check: DB unavailable (%s)", type(exc).__name__)
         checks["db"] = "unavailable"
         checks["status"] = "degraded"
 
@@ -48,13 +48,10 @@ async def health_check() -> dict | JSONResponse:
 
         from alchymine.config import get_settings
 
-        r = aioredis.from_url(get_settings().redis_url, decode_responses=True)
-        try:
+        async with aioredis.from_url(get_settings().redis_url, decode_responses=True) as r:
             await r.ping()
-        finally:
-            await r.close()
     except Exception as exc:
-        logger.warning("Health check: Redis unavailable: %s", exc)
+        logger.warning("Health check: Redis unavailable (%s)", type(exc).__name__)
         checks["redis"] = "unavailable"
         checks["status"] = "degraded"
 

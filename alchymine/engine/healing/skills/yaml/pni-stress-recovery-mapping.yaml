@@ -2,17 +2,15 @@ name: pni-stress-recovery-mapping
 modality: pni_mapping
 title: Stress and Recovery Mapping (PNI Journal)
 description: >-
-  A weekly journaling exercise informed by psychoneuroimmunology research.
-  By tracking stress, sleep, immune symptoms, and mood together, the practitioner
-  surfaces patterns linking mental states to physical wellbeing — useful as
-  data for self-understanding, not as a diagnostic tool.
+  A private reflection inspired by questions from psychoneuroimmunology
+  (PNI). Look for moments of effort and recovery in your week. A journal
+  cannot tell you what caused an illness or how your immune system is working.
 steps:
-  - At the end of each day, rate today's stress (1-10), sleep quality last night (1-10), and mood (1-10) in a notebook or app.
-  - Write one sentence describing the most stressful event and one describing the most restorative moment.
-  - Note any physical symptoms (headache, digestive change, muscle tension, illness).
-  - At the end of the week, look back at all 7 entries and circle patterns that repeat.
-  - Choose ONE small experiment for the coming week (earlier sleep, mid-day walk, evening stretch) and commit in writing.
-  - Notice without judgement; this is observation, not self-improvement pressure.
+  - If keeping notes feels helpful, choose a private place to write a few words.
+  - Describe one ordinary demand on your time today and what you noticed afterwards.
+  - Note something that gave you a break, even briefly. Leave the page blank if nothing comes to mind.
+  - At the end of the week, read only what you want to revisit. Do any patterns stand out?
+  - Choose a small change to try, such as leaving a gap between two tasks. Stop tracking if it becomes a source of worry.
 evidence_rating: C
 contraindications:
   - active autoimmune flare without medical supervision

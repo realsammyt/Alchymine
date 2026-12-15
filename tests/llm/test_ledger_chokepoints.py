@@ -285,11 +285,10 @@ class TestStreamChokepoint:
         assert len(rows) == 1
         assert rows[0].estimated is True
 
-    async def test_a_broken_ledger_does_not_truncate_the_stream(self, cost_meter_db) -> None:
+    async def test_a_broken_ledger_does_not_truncate_the_stream(
+        self, cost_meter_db, database_outage
+    ) -> None:
         """A logging failure must never cost the user their reply."""
-        from alchymine.api.deps import set_db_engine
-        from sqlalchemy.ext.asyncio import create_async_engine
-
         client = _claude_client()
         stream = _FakeStream(
             ["a", "b", "c"], _FinalMessage(usage=_Usage(input_tokens=10, output_tokens=5))
@@ -297,17 +296,13 @@ class TestStreamChokepoint:
         fake_sdk = MagicMock()
         fake_sdk.messages.stream = MagicMock(return_value=_FakeStreamManager(stream))
 
-        chunks: list[str] = []
         with patch("anthropic.AsyncAnthropic", return_value=fake_sdk):
-            async for chunk in client._stream_claude("prompt", "system", 100, 0.5):
-                chunks.append(chunk)
-                if len(chunks) == 1:
-                    # Break the ledger mid-stream, after the call is charged.
-                    broken = create_async_engine("postgresql+asyncpg://nobody@127.0.0.1:1/x")
-                    set_db_engine(broken)
-
-        set_db_engine(cost_meter_db)
-        await broken.dispose()
+            chunks_iter = client._stream_claude("prompt", "system", 100, 0.5)
+            chunks = [await anext(chunks_iter)]
+            # Break the ledger mid-stream, after the call is charged.
+            with database_outage:
+                async for chunk in chunks_iter:
+                    chunks.append(chunk)
         assert chunks == ["a", "b", "c"]
 
     async def test_cancellation_inside_the_recording_path_still_leaves_a_row(

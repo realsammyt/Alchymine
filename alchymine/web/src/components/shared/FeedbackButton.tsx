@@ -10,7 +10,7 @@ export default function FeedbackButton() {
     <>
       <button
         onClick={() => setOpen(true)}
-        className="fixed bottom-6 right-6 z-40 flex items-center gap-2 px-4 py-2.5 bg-surface border border-white/10 rounded-full shadow-lg text-sm font-body text-text/70 hover:text-text hover:border-white/20 transition-all hover:shadow-xl"
+        className="fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] right-3 lg:bottom-6 lg:right-6 z-40 flex min-h-[44px] min-w-[44px] justify-center items-center gap-2 p-3 lg:px-4 bg-surface border border-white/20 rounded-full shadow-lg text-sm font-body text-text/80 hover:text-text hover:border-white/30 transition-all hover:shadow-xl"
         aria-label="Open feedback form"
       >
         <svg
@@ -25,15 +25,12 @@ export default function FeedbackButton() {
         >
           <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
         </svg>
-        Feedback
+        <span className="hidden lg:inline">Feedback</span>
       </button>
 
       <FeedbackForm
         isOpen={open}
         onClose={() => setOpen(false)}
-        pageUrl={
-          typeof window !== "undefined" ? window.location.href : undefined
-        }
       />
     </>
   );

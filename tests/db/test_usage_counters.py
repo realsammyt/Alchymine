@@ -14,14 +14,15 @@ import os
 from collections.abc import AsyncGenerator, Iterator
 from datetime import UTC, datetime
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.schema import CreateSchema, DropSchema
 
-import alchymine.db.models  # noqa: F401 — register models with metadata
-from alchymine.db.base import Base
 from alchymine.db.usage_counters import (
     GLOBAL_SCOPE,
     CostCeilingExceeded,
@@ -50,12 +51,13 @@ def _clean_ledger_flag() -> Iterator[None]:
 
 
 @pytest_asyncio.fixture
-async def counter_engine() -> AsyncGenerator[AsyncEngine, None]:
+async def counter_engine(init_sqlite_schema) -> AsyncGenerator[AsyncEngine, None]:
     """Point the counter module's engine at an empty usage_counters table.
 
     Defaults to in-memory SQLite. Set ``TEST_COUNTER_DATABASE_URL`` to an
-    asyncpg URL to run this same file against a real PostgreSQL instance
-    that has already had ``alembic upgrade head`` applied. That is what
+    asyncpg URL for a disposable PostgreSQL database migrated to head.
+    Each test copies the migrated table definition into its own schema.
+    Copying the indexes instead of using the current ORM definition
     proves ``increment_and_get``'s ``pg_insert`` branch actually infers
     its conflict target from migration 0016's unique constraint. SQLite
     exercises a different dialect's ON CONFLICT and cannot show that.
@@ -64,23 +66,46 @@ async def counter_engine() -> AsyncGenerator[AsyncEngine, None]:
 
     pg_url = os.environ.get("TEST_COUNTER_DATABASE_URL")
     if pg_url:
-        engine = create_async_engine(pg_url)
-        # Schema comes from the migration, deliberately not create_all:
-        # the point is to test against the shape production will have.
-        async with engine.begin() as conn:
-            await conn.execute(text("DELETE FROM usage_counters"))
-    else:
+        if make_url(pg_url).drivername != "postgresql+asyncpg":
+            pytest.fail("TEST_COUNTER_DATABASE_URL requires postgresql+asyncpg")
+        schema = f"counter_test_{uuid4().hex}"
+        # Each concurrent connection must see the same private table, with
+        # no fallback to public if setup fails or a connection is replaced.
         engine = create_async_engine(
-            "sqlite+aiosqlite:///:memory:",
-            connect_args={"check_same_thread": False},
+            pg_url,
+            connect_args={"server_settings": {"search_path": schema}},
         )
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+    else:
+        engine = create_async_engine("sqlite+aiosqlite://")
 
-    set_db_engine(engine)
-    yield engine
-    set_db_engine(None)
-    await engine.dispose()
+    try:
+        if pg_url:
+            async with engine.begin() as conn:
+                await conn.execute(CreateSchema(schema))
+                assert await conn.scalar(text("SELECT current_schema()")) == schema
+                await conn.execute(
+                    text("CREATE TABLE usage_counters (LIKE public.usage_counters INCLUDING ALL)")
+                )
+                # LIKE copies the SERIAL default by reference. Never advance
+                # the source sequence, even while exercising the 20-way race.
+                await conn.execute(text("ALTER TABLE usage_counters ALTER COLUMN id DROP DEFAULT"))
+                await conn.execute(
+                    text(
+                        "ALTER TABLE usage_counters ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY"
+                    )
+                )
+        else:
+            await init_sqlite_schema(engine)
+        set_db_engine(engine)
+        try:
+            yield engine
+        finally:
+            set_db_engine(None)
+            if pg_url:
+                async with engine.begin() as conn:
+                    await conn.execute(DropSchema(schema, cascade=True))
+    finally:
+        await engine.dispose()
 
 
 class TestPeriodKeys:
@@ -179,20 +204,13 @@ class TestConsume:
         await consume(scope="user-a", meter="art_generations", ceiling=3, period_key="2026-08-13")
 
     async def test_fails_closed_when_the_database_is_unreachable(
-        self, counter_engine: AsyncEngine
+        self, counter_engine: AsyncEngine, database_outage
     ) -> None:
         """A broken meter must block the call, never fall through to unlimited."""
-        from alchymine.api.deps import set_db_engine
-
-        broken = create_async_engine("postgresql+asyncpg://nobody@127.0.0.1:1/nothing")
-        set_db_engine(broken)
-        try:
+        with database_outage:
             with pytest.raises(CostCeilingExceeded) as excinfo:
                 await consume(scope=GLOBAL_SCOPE, meter="llm_calls", ceiling=1_000_000)
             assert excinfo.value.reason == "meter_unavailable"
-        finally:
-            set_db_engine(counter_engine)
-            await broken.dispose()
 
 
 @pytest.mark.asyncio
@@ -321,21 +339,14 @@ class TestCheckCeiling:
         assert excinfo.value.retry_at == next_month_start()
 
     async def test_fails_closed_when_the_counter_cannot_be_read(
-        self, counter_engine: AsyncEngine
+        self, counter_engine: AsyncEngine, database_outage
     ) -> None:
-        from alchymine.api.deps import set_db_engine
-
-        broken = create_async_engine("postgresql+asyncpg://nobody@127.0.0.1:1/nothing")
-        set_db_engine(broken)
-        try:
+        with database_outage:
             with pytest.raises(CostCeilingExceeded) as excinfo:
                 await check_ceiling(
                     scope=GLOBAL_SCOPE, meter="spend_micros_daily", ceiling=1_000_000
                 )
             assert excinfo.value.reason == "meter_unavailable"
-        finally:
-            set_db_engine(counter_engine)
-            await broken.dispose()
 
 
 class TestLedgerHealth:
@@ -397,17 +408,10 @@ class TestCheckCeilingIgnoresLedgerHealth:
         assert await check_ceiling(scope=GLOBAL_SCOPE, meter="spend_micros_daily", ceiling=10) == 0
 
     async def test_an_unreadable_counter_still_fails_closed(
-        self, counter_engine: AsyncEngine
+        self, counter_engine: AsyncEngine, database_outage
     ) -> None:
         """Its own fail-closed rule is untouched."""
-        from alchymine.api.deps import set_db_engine
-
-        broken = create_async_engine("postgresql+asyncpg://nobody@127.0.0.1:1/nothing")
-        set_db_engine(broken)
-        try:
+        with database_outage:
             with pytest.raises(CostCeilingExceeded) as excinfo:
                 await check_ceiling(scope=GLOBAL_SCOPE, meter="spend_micros_daily", ceiling=10)
             assert excinfo.value.reason == "meter_unavailable"
-        finally:
-            set_db_engine(counter_engine)
-            await broken.dispose()

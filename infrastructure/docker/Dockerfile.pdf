@@ -2,14 +2,14 @@
 # Alchymine PDF Service — Puppeteer-based PDF generation
 # ============================================================================
 
-FROM node:22-slim
+FROM node:22-slim AS runtime
 
 LABEL maintainer="Alchymine <tyler@futuretalk.ca>"
 LABEL description="Alchymine PDF Service - Puppeteer-based PDF generation"
 
 # Install Chromium dependencies and tini
 # Using Debian slim so we use apt-get
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get upgrade -y --no-install-recommends && apt-get install -y --no-install-recommends \
     ca-certificates \
     chromium \
     fonts-liberation \

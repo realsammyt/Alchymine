@@ -31,47 +31,15 @@ Postgres-only types) so the same DDL applies on both.
 
 from __future__ import annotations
 
-import os
-
 import pytest
-from sqlalchemy import create_engine, inspect, text
-
-
-def _alembic_config(async_url: str):
-    """Build an Alembic Config pointed at *async_url*."""
-    from alembic.config import Config
-
-    import alchymine
-
-    pkg_root = os.path.dirname(os.path.dirname(alchymine.__file__))
-    cfg = Config(os.path.join(pkg_root, "alembic.ini"))
-    cfg.set_main_option("sqlalchemy.url", async_url)
-    return cfg
-
+from sqlalchemy import inspect, text
 
 PRACTICE_TABLES = ("practice_log", "ecology_state", "integration_entries")
 
 
 @pytest.fixture
-def db_at_0017(tmp_path, monkeypatch):
-    """A SQLite database migrated to 0017 — the state main is in today.
-
-    Yields ``(engine, cfg)`` so a test can run the 0018 upgrade against
-    it and inspect what landed.
-    """
-    from alembic import command
-
-    db_path = tmp_path / "practice_layer.db"
-    async_url = f"sqlite+aiosqlite:///{db_path}"
-    sync_url = f"sqlite:///{db_path}"
-    monkeypatch.setenv("DATABASE_URL", async_url)
-
-    cfg = _alembic_config(async_url)
-    command.upgrade(cfg, "0017")
-
-    engine = create_engine(sync_url)
-    yield engine, cfg
-    engine.dispose()
+def db_at_0017(migration_db):
+    return migration_db("0017")
 
 
 @pytest.fixture
@@ -87,7 +55,7 @@ def db_at_0018(db_at_0017):
 class TestRevisionChain:
     """0018 follows 0017, on the one path the chain has."""
 
-    def test_0018_sits_on_the_single_head_path(self):
+    def test_0018_sits_on_the_single_head_path(self, migration_scripts):
         """Two heads is a merge conflict that only shows up on deploy.
 
         The head itself moves forward with every migration that lands,
@@ -95,9 +63,7 @@ class TestRevisionChain:
         that 0018 is an ancestor of it, rather than a literal that needs
         editing whenever somebody adds a revision.
         """
-        from alembic.script import ScriptDirectory
-
-        script = ScriptDirectory.from_config(_alembic_config("sqlite://"))
+        script = migration_scripts
 
         heads = list(script.get_heads())
         assert len(heads) == 1, f"expected a single head, got {heads}"

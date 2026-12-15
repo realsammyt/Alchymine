@@ -1,12 +1,11 @@
 {
   "name": "Alchymine",
   "short_name": "Alchymine",
-  "description": "AI-powered Personal Transformation Operating System",
+  "description": "Try a small purpose experiment, keep a private plan and reflect on what you learn.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0f0f23",
-  "theme_color": "#8b5cf6",
-  "orientation": "portrait-primary",
+  "background_color": "#0a0a0f",
+  "theme_color": "#0a0a0f",
   "icons": [
     {
       "src": "/icon-192.png",
@@ -19,7 +18,7 @@
       "type": "image/png"
     }
   ],
-  "categories": ["lifestyle", "health", "education"],
+  "categories": ["lifestyle", "education"],
   "lang": "en",
   "dir": "ltr"
 }

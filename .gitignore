@@ -63,6 +63,12 @@ next-env.d.ts
 # Only ignore ephemeral Docker artifacts
 docker-compose.override.yml
 .docker/
+/backups/
+/deploys/
+/.deployed-version
+/.previous-version
+/infrastructure/nginx/*.deploy-bak
+*.sql.gz
 
 # ─── Environment & Secrets ────────────────────────────────────────────────
 .env
@@ -170,6 +176,7 @@ scripts/setup-resend-key.sh
 !.claude/skills/
 .claude/skills/*
 !.claude/skills/alch-dev-auto/
+!.claude/skills/test-loop/
 .ignore/
 .worktrees/
 .superpowers/

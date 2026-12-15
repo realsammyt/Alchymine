@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import DailyProtocol from "../DailyProtocol";
 import { remainingPractices } from "../PracticeNudge";
@@ -379,16 +380,20 @@ describe("DailyProtocol follow-ups", () => {
     fireEvent.click(within(card).getByRole("button", { name: "Save" }));
 
     // Two writes, one completion. The server keys the record on the
-    // practice log row, so both land on the same one.
+    // practice log row, so both land on the same one, and each names its
+    // prompt so a reload can tell which one the note answered (#325).
     await waitFor(() => expect(props.onIntegrate).toHaveBeenCalledTimes(2));
-    expect(props.onIntegrate).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({ practice_log_id: "log-99" }),
-    );
-    expect(props.onIntegrate).toHaveBeenNthCalledWith(
-      2,
-      expect.objectContaining({ practice_log_id: "log-99" }),
-    );
+    expect(props.onIntegrate).toHaveBeenNthCalledWith(1, {
+      practice_log_id: "log-99",
+      note: "Settling, mostly.",
+      source: "self_check",
+    });
+    expect(props.onIntegrate).toHaveBeenNthCalledWith(2, {
+      practice_log_id: "log-99",
+      capacity_delta: null,
+      note: null,
+      source: "reading",
+    });
 
     expect(
       within(card).getByText("Saved. Only you see this."),
@@ -662,6 +667,334 @@ describe("DailyProtocol hydration", () => {
 
     renderProtocol({ loggedToday: log });
     expect(screen.getAllByText("Done today.")).toHaveLength(2);
+  });
+});
+
+// ─── Answered prompts after a reload (#325) ──────────────────────────
+
+const SELF_CHECK_SAVED = "Saved. Only you see this.";
+const READING_SAVED = "Logged. It'll show up on your dashboard.";
+
+function morningFloorCard() {
+  return within(morningSection()).getAllByRole("article")[0];
+}
+
+/** An entry's integration read, defaulting to nothing answered and both prompts known unsaved. */
+function answered(
+  overrides: Partial<NonNullable<PracticeLogEntry["integration"]>> = {},
+) {
+  return {
+    capacity_answered: false,
+    note_answered: false,
+    self_check_saved: false,
+    reading_saved: false,
+    ...overrides,
+  };
+}
+
+/** The shape every entry from before the markers, or from an older client, comes back in. */
+function unmarked(capacity: boolean, note: boolean) {
+  return answered({
+    capacity_answered: capacity,
+    note_answered: note,
+    self_check_saved: null,
+    reading_saved: null,
+  });
+}
+
+function expectSelfCheckOffered(card: HTMLElement) {
+  expect(
+    within(card).getByLabelText(FLOOR_DEFINITION.self_check.question),
+  ).toBeInTheDocument();
+  expect(within(card).queryByText(SELF_CHECK_SAVED)).not.toBeInTheDocument();
+}
+
+function expectReadingOffered(card: HTMLElement) {
+  expect(within(card).getByRole("button", { name: "Save" })).toBeInTheDocument();
+  expect(within(card).queryByText(READING_SAVED)).not.toBeInTheDocument();
+}
+
+describe("DailyProtocol answered prompts", () => {
+  it("does not ask the self-check again once it is saved", () => {
+    renderProtocol({
+      loggedToday: [
+        logEntry({
+          integration: answered({ note_answered: true, self_check_saved: true }),
+        }),
+      ],
+    });
+
+    const card = morningFloorCard();
+    expect(
+      within(card).queryByLabelText(FLOOR_DEFINITION.self_check.question),
+    ).not.toBeInTheDocument();
+    expect(within(card).getByText(SELF_CHECK_SAVED)).toBeInTheDocument();
+    expectReadingOffered(card);
+  });
+
+  it("settles the reading, not the self-check, when the note was typed into the reading", () => {
+    // The #325 regression: "Rather not say" with a note in the reading's box.
+    renderProtocol({
+      loggedToday: [
+        logEntry({
+          integration: answered({ note_answered: true, reading_saved: true }),
+        }),
+      ],
+    });
+
+    const card = morningFloorCard();
+    expect(within(card).getByText(READING_SAVED)).toBeInTheDocument();
+    expect(within(card).queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
+    expectSelfCheckOffered(card);
+  });
+
+  it("does not ask for the reading again once one is saved", () => {
+    renderProtocol({
+      loggedToday: [
+        logEntry({
+          integration: answered({ capacity_answered: true, reading_saved: true }),
+        }),
+      ],
+    });
+
+    const card = morningFloorCard();
+    expect(within(card).queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
+    expect(within(card).getByText(READING_SAVED)).toBeInTheDocument();
+    expectSelfCheckOffered(card);
+  });
+
+  it("counts a reading saved with nothing chosen and no note as answered", () => {
+    renderProtocol({
+      loggedToday: [logEntry({ integration: answered({ reading_saved: true }) })],
+    });
+
+    const card = morningFloorCard();
+    expect(within(card).getByText(READING_SAVED)).toBeInTheDocument();
+    expectSelfCheckOffered(card);
+  });
+
+  it("asks nothing again when both prompts were answered", () => {
+    renderProtocol({
+      loggedToday: [
+        logEntry({
+          integration: answered({
+            note_answered: true,
+            self_check_saved: true,
+            reading_saved: true,
+          }),
+        }),
+      ],
+    });
+
+    const card = morningFloorCard();
+    expect(within(card).getByText(SELF_CHECK_SAVED)).toBeInTheDocument();
+    expect(within(card).getByText(READING_SAVED)).toBeInTheDocument();
+    expect(within(card).queryByRole("textbox")).not.toBeInTheDocument();
+  });
+
+  it("offers both prompts when the completion has no entry", () => {
+    renderProtocol({ loggedToday: [logEntry({ integration: null })] });
+
+    const card = morningFloorCard();
+    expectSelfCheckOffered(card);
+    expectReadingOffered(card);
+  });
+
+  it("does not guess which prompt wrote a note from before the markers", () => {
+    renderProtocol({ loggedToday: [logEntry({ integration: unmarked(false, true) })] });
+
+    const card = morningFloorCard();
+    expectSelfCheckOffered(card);
+    expectReadingOffered(card);
+  });
+
+  it("does not claim an unmarked empty entry was a saved reading", () => {
+    renderProtocol({ loggedToday: [logEntry({ integration: unmarked(false, false) })] });
+
+    const card = morningFloorCard();
+    expectSelfCheckOffered(card);
+    expectReadingOffered(card);
+  });
+
+  it("settles the reading from a stored capacity even without a marker", () => {
+    // The capacity is the reading's own answer, whoever sent it.
+    renderProtocol({ loggedToday: [logEntry({ integration: unmarked(true, true) })] });
+
+    const card = morningFloorCard();
+    expect(within(card).getByText(READING_SAVED)).toBeInTheDocument();
+    expectSelfCheckOffered(card);
+  });
+
+  it("keeps the self-check on offer across a reload after a note typed only into the reading", async () => {
+    const onIntegrate = jest.fn().mockResolvedValue(undefined);
+    const first = renderProtocol({
+      onIntegrate,
+      loggedToday: [logEntry({ id: "log-5", integration: null })],
+    });
+
+    let card = morningFloorCard();
+    fireEvent.click(within(card).getByLabelText("Rather not say"));
+    fireEvent.change(
+      within(card).getByLabelText("Anything else worth writing down? Optional."),
+      { target: { value: "Calmer than I expected." } },
+    );
+    fireEvent.click(within(card).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(within(card).getByText(READING_SAVED)).toBeInTheDocument(),
+    );
+    // The body tests/api/test_practice_log.py posts for this case.
+    expect(onIntegrate).toHaveBeenCalledWith({
+      practice_log_id: "log-5",
+      capacity_delta: null,
+      note: "Calmer than I expected.",
+      source: "reading",
+    });
+    first.unmount();
+
+    // Reloaded with what GET /practice/log answers after that save.
+    renderProtocol({
+      loggedToday: [
+        logEntry({
+          id: "log-5",
+          integration: answered({ note_answered: true, reading_saved: true }),
+        }),
+      ],
+    });
+
+    card = morningFloorCard();
+    expect(within(card).getByText(READING_SAVED)).toBeInTheDocument();
+    expectSelfCheckOffered(card);
+  });
+
+  it("reads a server that sends no markers as an older one", () => {
+    renderProtocol({
+      loggedToday: [
+        logEntry({
+          integration: {
+            capacity_answered: false,
+            note_answered: true,
+          } as PracticeLogEntry["integration"],
+        }),
+      ],
+    });
+
+    const card = morningFloorCard();
+    expectSelfCheckOffered(card);
+    expectReadingOffered(card);
+  });
+
+  it("keeps two completions of one practice apart", () => {
+    renderProtocol({
+      loggedToday: [
+        logEntry({
+          id: "log-evening",
+          protocol_slot: "evening",
+          integration: null,
+        }),
+        logEntry({
+          id: "log-morning",
+          integration: answered({
+            note_answered: true,
+            self_check_saved: true,
+            reading_saved: true,
+          }),
+        }),
+      ],
+    });
+
+    expect(within(morningFloorCard()).queryByRole("textbox")).not.toBeInTheDocument();
+    const evening = within(eveningSection()).getAllByRole("article")[0];
+    expect(
+      within(evening).getByLabelText(FLOOR_DEFINITION.self_check.question),
+    ).toBeInTheDocument();
+    expect(within(evening).getByRole("button", { name: "Save" })).toBeInTheDocument();
+  });
+
+  it("saves the unanswered part against the same completion", async () => {
+    const { props } = renderProtocol({
+      loggedToday: [
+        logEntry({
+          id: "log-77",
+          integration: answered({ note_answered: true, self_check_saved: true }),
+        }),
+      ],
+    });
+
+    const card = morningFloorCard();
+    fireEvent.click(within(card).getByLabelText("A bit more"));
+    fireEvent.click(within(card).getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(within(card).getByText(READING_SAVED)).toBeInTheDocument(),
+    );
+    expect(props.onIntegrate).toHaveBeenCalledTimes(1);
+    expect(props.onIntegrate).toHaveBeenCalledWith({
+      practice_log_id: "log-77",
+      capacity_delta: 1,
+      note: null,
+      source: "reading",
+    });
+    expect(within(card).getByText(SELF_CHECK_SAVED)).toBeInTheDocument();
+  });
+
+  it("does not undo a save when a later read of the log is older", async () => {
+    const props = {
+      today: TODAY,
+      lookup: (_packId: string, slug: string) =>
+        slug === "find-the-floor" ? FLOOR_DEFINITION : undefined,
+      onLog: jest.fn(),
+      onIntegrate: jest.fn().mockResolvedValue(undefined),
+    };
+    const { rerender } = render(
+      <DailyProtocol {...props} loggedToday={[logEntry({ id: "log-77" })]} />,
+    );
+
+    const card = morningFloorCard();
+    fireEvent.click(within(card).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(within(card).getByText(READING_SAVED)).toBeInTheDocument(),
+    );
+
+    // A retried read that predates the save, so it says nothing was answered.
+    rerender(
+      <DailyProtocol
+        {...props}
+        loggedToday={[logEntry({ id: "log-77", integration: null })]}
+      />,
+    );
+    expect(within(card).getByText(READING_SAVED)).toBeInTheDocument();
+  });
+
+  it("hydrates the same way under StrictMode without moving focus", () => {
+    const props = {
+      today: TODAY,
+      lookup: (_packId: string, slug: string) =>
+        slug === "find-the-floor" ? FLOOR_DEFINITION : undefined,
+      onLog: jest.fn(),
+      onIntegrate: jest.fn(),
+      loggedToday: [
+        logEntry({
+          integration: answered({
+            capacity_answered: true,
+            note_answered: true,
+            self_check_saved: true,
+            reading_saved: true,
+          }),
+        }),
+      ],
+    };
+    render(
+      <StrictMode>
+        <DailyProtocol {...props} />
+      </StrictMode>,
+    );
+
+    const card = morningFloorCard();
+    expect(within(card).getByText(SELF_CHECK_SAVED)).toBeInTheDocument();
+    expect(within(card).getByText(READING_SAVED)).toBeInTheDocument();
+    expect(within(card).queryByRole("textbox")).not.toBeInTheDocument();
+    // A settled card on load is not a save the user just made.
+    expect(document.body).toHaveFocus();
   });
 });
 

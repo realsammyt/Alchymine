@@ -9,7 +9,7 @@ on:
     types: [published]
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: alchymine-production-release
   cancel-in-progress: false
 
 env:
@@ -29,6 +29,7 @@ jobs:
       version: ${{ steps.parse.outputs.version }}
       is_prerelease: ${{ steps.parse.outputs.is_prerelease }}
       build_date: ${{ steps.parse.outputs.build_date }}
+      site_url: ${{ steps.parse.outputs.site_url }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,28 +37,36 @@ jobs:
 
       - name: Parse release tag
         id: parse
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          MARKED_PRERELEASE: ${{ github.event.release.prerelease }}
+          SITE_URL: ${{ vars.NEXT_PUBLIC_SITE_URL || 'https://alchymine.com' }}
         run: |
-          TAG="${{ github.event.release.tag_name }}"
-          echo "Processing tag: $TAG"
-
           # Validate semver format
           if [[ ! "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-([a-zA-Z]+\.[0-9]+))?$ ]]; then
-            echo "::error::Invalid tag format: $TAG (expected v<major>.<minor>.<patch>[-<prerelease>])"
+            echo "::error::Expected v<major>.<minor>.<patch>[-<prerelease>]"
             exit 1
           fi
 
           VERSION="${TAG#v}"
           PRERELEASE="${BASH_REMATCH[5]}"
+          if [[ ! "$SITE_URL" =~ ^https://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]]; then
+            echo "::error::Set NEXT_PUBLIC_SITE_URL to the lowercase HTTPS site origin."
+            exit 1
+          fi
           BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
 
           IS_PRERELEASE="false"
-          if [[ -n "$PRERELEASE" ]]; then
+          if [[ -n "$PRERELEASE" || "$MARKED_PRERELEASE" == "true" ]]; then
             IS_PRERELEASE="true"
           fi
 
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
-          echo "build_date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
+          {
+            echo "site_url=$SITE_URL"
+            echo "version=${VERSION}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "build_date=${BUILD_DATE}"
+          } >> "$GITHUB_OUTPUT"
 
           echo "Parsed: version=${VERSION}, prerelease=${IS_PRERELEASE}"
 
@@ -78,22 +87,22 @@ jobs:
           - image: api
             context: .
             dockerfile: infrastructure/docker/Dockerfile.api
+            runtime: runtime
             platforms: linux/amd64,linux/arm64
             build_args: ""
           - image: web
             context: .
             dockerfile: infrastructure/docker/Dockerfile.web
+            runtime: runner
             # arm64 disabled: QEMU-emulated npm ci segfaults on GitHub Actions
             platforms: linux/amd64
-            build_args: APP_VERSION=${{ needs.validate.outputs.version }}
+            build_args: |
+              APP_VERSION=${{ needs.validate.outputs.version }}
+              NEXT_PUBLIC_SITE_URL=${{ needs.validate.outputs.site_url }}
           - image: worker
             context: .
             dockerfile: infrastructure/docker/Dockerfile.worker
-            platforms: linux/amd64,linux/arm64
-            build_args: ""
-          - image: pdf
-            context: .
-            dockerfile: infrastructure/docker/Dockerfile.pdf
+            runtime: runtime
             platforms: linux/amd64,linux/arm64
             build_args: ""
     steps:
@@ -129,6 +138,8 @@ jobs:
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
+          pull: true
+          no-cache-filters: ${{ matrix.runtime }}
           platforms: ${{ matrix.platforms }}
           push: true
           tags: ${{ steps.docker-meta.outputs.tags }}
@@ -150,8 +161,13 @@ jobs:
     runs-on: ubuntu-latest
     needs: [validate, build-release]
     permissions:
+      contents: read
       packages: read
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.3.0
         with:
@@ -159,22 +175,42 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Pull and verify API image starts
+      - name: Verify the published revisions
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          IMAGE="${{ env.IMAGE_PREFIX }}-api:${{ needs.validate.outputs.version }}"
-          docker pull "$IMAGE"
-          # Dummy env vars satisfy pydantic-settings validators at import time
-          docker run --rm \
-            -e JWT_SECRET_KEY="smoke-test-dummy-key-that-is-at-least-32-chars-long" \
-            "$IMAGE" python -c "from alchymine.api.main import app; print('API smoke test passed')"
+          for service in api worker web; do
+            image="$IMAGE_PREFIX-$service:$VERSION"
+            docker pull "$image"
+            test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$GITHUB_SHA"
+          done
 
-      - name: Pull and verify Worker image starts
+      - name: Render a sample PDF as the worker user
         run: |
           IMAGE="${{ env.IMAGE_PREFIX }}-worker:${{ needs.validate.outputs.version }}"
-          docker pull "$IMAGE"
-          docker run --rm \
+          docker run --rm -i --network none \
             -e JWT_SECRET_KEY="smoke-test-dummy-key-that-is-at-least-32-chars-long" \
-            "$IMAGE" python -c "from alchymine.workers.celery_app import celery_app; print('Worker smoke test passed')"
+            "$IMAGE" python - <<'PY'
+          import asyncio
+          import os
+          from alchymine.workers.celery_app import celery_app
+          from alchymine.engine.reports.pdf_renderer import PDFRenderer
+
+          assert os.geteuid() != 0
+          pdf = asyncio.run(PDFRenderer().render_pdf("<h1>Report check</h1>"))
+          assert pdf.startswith(b"%PDF-") and pdf.rstrip().endswith(b"%%EOF")
+          print("Worker PDF rendered", len(pdf), "bytes")
+          PY
+
+      - name: Exercise account access and encrypted report delivery on fresh stores
+        timeout-minutes: 12
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          python3 tests/infrastructure/smoke_release.py \
+            --api "$IMAGE_PREFIX-api:$VERSION" \
+            --worker "$IMAGE_PREFIX-worker:$VERSION" \
+            --web "$IMAGE_PREFIX-web:$VERSION"
 
   # ──────────────────────────────────────────────
   # Update GitHub Release with Docker image info
@@ -182,7 +218,7 @@ jobs:
   update-release:
     name: "Update release notes"
     runs-on: ubuntu-latest
-    needs: [validate, build-release]
+    needs: [validate, build-release, smoke-test]
     permissions:
       contents: write
     steps:
@@ -202,7 +238,6 @@ jobs:
             echo "docker pull ${PREFIX}-api:${VERSION}"
             echo "docker pull ${PREFIX}-web:${VERSION}"
             echo "docker pull ${PREFIX}-worker:${VERSION}"
-            echo "docker pull ${PREFIX}-pdf:${VERSION}"
             echo '```'
           } >> /tmp/body.md
           gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file /tmp/body.md
@@ -212,47 +247,77 @@ jobs:
   # ──────────────────────────────────────────────
   deploy:
     name: "Deploy to production"
+    if: needs.validate.outputs.is_prerelease == 'false'
     runs-on: ubuntu-latest
     needs: [validate, build-release, smoke-test]
     environment: production
     permissions:
       contents: read
     steps:
-      - name: Deploy via SSH (zero-downtime)
+      - name: Check the configured SSH host identity
+        env:
+          HOST_FINGERPRINT: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
+        run: |
+          if [[ ! "$HOST_FINGERPRINT" =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]]; then
+            echo "::error::Set DEPLOY_HOST_FINGERPRINT from the trusted server console before connecting."
+            exit 1
+          fi
+      - name: Deploy via SSH
         uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.0.3
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           passphrase: ${{ secrets.DEPLOY_SSH_PASSPHRASE }}
-          command_timeout: 20m
+          fingerprint: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
+          command_timeout: 85m
           script: |
             set -euo pipefail
-            TAG="${{ github.event.release.tag_name }}"
-            VERSION="${TAG#v}"
-            echo "Deploying Alchymine ${TAG} (zero-downtime)..."
+            umask 077
+            VERSION="${{ needs.validate.outputs.version }}"
+            SITE_URL="${{ needs.validate.outputs.site_url }}"
+            REVISION="${{ github.sha }}"
+            TAG="v${VERSION}"
+            echo "Deploying Alchymine ${TAG}..."
 
             cd /home/alchymine/Alchymine
+            mkdir -p deploys
+            # Keep the lock through extraction, including when an older
+            # SSH client disconnected with the remote release still running.
+            exec 8>deploys/archive.lock
+            flock -n 8 || { echo "Another release is still running."; exit 1; }
+            if ! flock -n deploys/deploy.lock true ||
+               docker container inspect alchymine-api-tmp >/dev/null 2>&1 ||
+               docker container inspect alchymine-web-tmp >/dev/null 2>&1; then
+              echo "Finish or recover the previous rollout before extracting another."
+              exit 1
+            fi
 
             # Download release tarball for updated compose files, scripts, nginx config
             # --fail: return exit code 22 on HTTP errors (instead of saving error HTML)
             # --retry: retry transient failures
             echo "Downloading ${TAG} tarball..."
-            TARBALL="/tmp/alchymine-${TAG}.tar.gz"
-            curl --fail --silent --show-error --location --retry 3 --retry-delay 5 \
-              "https://github.com/realsammyt/Alchymine/archive/refs/tags/${TAG}.tar.gz" \
+            if [ -f infrastructure/nginx/nginx.conf.deploy-bak ]; then
+              echo "Recover the previous release before extracting another."
+              exit 1
+            fi
+            RELEASE_DIR=$(mktemp -d)
+            TARBALL="$RELEASE_DIR/release.tar.gz"
+            trap 'rm -rf -- "$RELEASE_DIR"' EXIT
+            curl --fail --silent --show-error --location --retry 3 --retry-delay 5 --max-time 180 \
+              "https://github.com/realsammyt/Alchymine/archive/${REVISION}.tar.gz" \
               -o "${TARBALL}"
 
             # Validate the tarball is actually a gzip file before extracting
             if ! file "${TARBALL}" | grep -q 'gzip'; then
               echo "ERROR: Downloaded file is not a valid gzip tarball."
-              echo "Content: $(head -c 200 "${TARBALL}")"
               rm -f "${TARBALL}"
               exit 1
             fi
 
-            tar xzf "${TARBALL}" --strip-components=1 -C /home/alchymine/Alchymine
-            rm -f "${TARBALL}"
+            # Stage the exact source commit used by Buildx. Check each pulled
+            # image's revision before installing the selected host assets.
+            tar xzf "${TARBALL}" --no-same-owner --strip-components=1 -C "$RELEASE_DIR"
 
             # Verify production env file exists
             if [ ! -f .env.production ]; then
@@ -261,5 +326,5 @@ jobs:
             fi
 
             # Run zero-downtime deploy (pulls GHCR images, health-checks, swaps nginx)
-            chmod +x infrastructure/scripts/deploy-zero-downtime.sh
-            infrastructure/scripts/deploy-zero-downtime.sh "${VERSION}"
+            bash "$RELEASE_DIR/infrastructure/scripts/deploy-zero-downtime.sh" \
+              "$VERSION" "$RELEASE_DIR" "$SITE_URL" "$REVISION"

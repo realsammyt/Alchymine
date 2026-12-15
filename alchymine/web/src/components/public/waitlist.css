@@ -1,0 +1,23 @@
+.invitation { min-width: 0; font-size: max(16px, 1rem); }
+.invitation form { display: flex; flex-wrap: wrap; gap: .75rem; align-items: stretch; margin-top: 1.3rem; }
+.invitation input, .invitation button {
+  font: 500 max(16px, 1rem)/1.4 var(--font-body), sans-serif;
+  padding: .85rem 1.15rem;
+  min-height: 48px;
+  max-width: 100%;
+}
+.invitation input { flex: 1 1 12rem; min-width: 0; background: #101d2b; color: #faf3e2; border: 1px solid #70859a; border-radius: .6rem; }
+.invitation input::placeholder { color: #a6b8c9; }
+.invitation button { flex: 0 1 auto; border-radius: 3rem; color: #080f1c; background: #f0c679; }
+.invitation button:hover { background: #ffde9d; }
+.invitation button:disabled { opacity: .8; cursor: wait; }
+.invitation p.invite-details { margin-top: .85rem; font-size: max(14px, .92rem); line-height: 1.55; color: #b7c6d4; }
+.invitation a { text-decoration: underline; text-underline-offset: .2em; color: #95dbd2; }
+.invitation [role=status] p, .invitation p[role=alert] { margin-top: 1rem; font-size: max(16px, 1rem); color: #a8e6df; }
+.invitation p[role=alert] { color: #ffc9b6; }
+.invitation :is(input, button, a):focus-visible { outline: 2px solid #f0c679; outline-offset: 4px; }
+@media (max-width: 520px) {
+  .invitation form { flex-direction: column; }
+  .invitation input { flex-basis: auto; width: 100%; }
+  .invitation button { width: 100%; }
+}

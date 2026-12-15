@@ -32,7 +32,6 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
 import pytest_asyncio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
@@ -161,7 +160,7 @@ def _run_the_task() -> None:
     fake_sdk = MagicMock()
     fake_sdk.messages.create = AsyncMock(return_value=response)
 
-    with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}, clear=False):
+    with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key", "LLM_BACKEND": "claude"}):
         get_settings.cache_clear()
         try:
             with patch("alchymine.workers.tasks.MasterOrchestrator") as orchestrator:

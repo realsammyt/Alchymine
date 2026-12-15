@@ -15,13 +15,36 @@ Environment variable names follow the field names in UPPER_CASE by default
 from __future__ import annotations
 
 import logging
+import re
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
+
+
+def _is_bare_origin(url: str, environment: str) -> bool:
+    """True for ``https://host[:port]`` exactly, or plain-http localhost in development."""
+    try:
+        parts = urlsplit(url)
+        parts.port  # noqa: B018 — raises ValueError on a malformed port
+    except ValueError:
+        return False
+    local_http = (
+        environment == "development"
+        and parts.scheme == "http"
+        and parts.hostname in ("localhost", "127.0.0.1")
+    )
+    return (
+        (parts.scheme == "https" or local_http)
+        and bool(parts.hostname)
+        and "@" not in parts.netloc
+        and url == f"{parts.scheme}://{parts.netloc}"
+        and url == url.lower()
+    )
 
 
 class Settings(BaseSettings):
@@ -209,7 +232,17 @@ class Settings(BaseSettings):
     email_provider: str = "resend"
     resend_api_key: str = ""
     email_from: str = "noreply@alchymine.app"
+    feedback_notify_email: str = ""  # Optional operator inbox, distinct from a sending identity.
     frontend_url: str = "http://localhost:3000"
+
+    # ── Blueprint checkout sandbox (#341) ────────────────────────────────
+    # Admin-only Stripe TEST-mode rehearsal. Off by default; the validator
+    # at the bottom turns it back off unless ENVIRONMENT is explicitly
+    # development or staging, both secrets are test-mode, and FRONTEND_URL
+    # is an explicitly set bare origin.
+    blueprint_sandbox_enabled: bool = False
+    stripe_test_secret_key: str = ""
+    stripe_test_webhook_secret: str = ""
 
     # ── Healing ─────────────────────────────────────────────────────────
     # Optional path to an external directory of healing skill YAML files.
@@ -466,18 +499,6 @@ class Settings(BaseSettings):
             )
         return v
 
-    @field_validator("resend_api_key")
-    @classmethod
-    def validate_resend_api_key(cls, v: str, info: object) -> str:
-        """Require Resend API key in production so password reset emails are delivered."""
-        data: dict = getattr(info, "data", {})
-        env = data.get("environment", "development")
-        if env == "production" and not v:
-            raise ValueError(
-                "RESEND_API_KEY must be set in production for password reset email delivery."
-            )
-        return v
-
     @field_validator("alchymine_encryption_key")
     @classmethod
     def validate_encryption_key(cls, v: str, info: object) -> str:
@@ -490,6 +511,32 @@ class Settings(BaseSettings):
                 "Generate one with: python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'"
             )
         return v
+
+    @model_validator(mode="after")
+    def confine_blueprint_sandbox(self) -> Settings:
+        """Fail closed: switch the checkout sandbox off unless every guard holds.
+
+        Switched off and logged rather than raised, so a stray flag can't
+        take the whole API down, and the log names the rule, never a value.
+        """
+        if not self.blueprint_sandbox_enabled:
+            return self
+        explicit = self.model_fields_set
+        reason = ""
+        if "environment" not in explicit or self.environment not in ("development", "staging"):
+            reason = "ENVIRONMENT must be explicitly set to development or staging"
+        elif not re.fullmatch(r"(sk|rk)_test_[A-Za-z0-9]+", self.stripe_test_secret_key):
+            reason = "STRIPE_TEST_SECRET_KEY must be a Stripe test-mode secret key"
+        elif not re.fullmatch(r"whsec_[A-Za-z0-9+/=]+", self.stripe_test_webhook_secret):
+            reason = "STRIPE_TEST_WEBHOOK_SECRET must be a Stripe webhook signing secret"
+        elif "frontend_url" not in explicit or not _is_bare_origin(
+            self.frontend_url, self.environment
+        ):
+            reason = "FRONTEND_URL must be explicitly set to a bare https origin"
+        if reason:
+            logger.error("Blueprint checkout sandbox disabled: %s", reason)
+            self.blueprint_sandbox_enabled = False
+        return self
 
 
 @lru_cache

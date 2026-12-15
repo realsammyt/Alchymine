@@ -3,7 +3,7 @@
  * pay for this".
  *
  * - **402 `plan_upgrade_required`** the plan does not include this
- *   surface at all. Waiting changes nothing; upgrading does.
+ *   surface at all. Point to an explanation of access options.
  * - **429 `plan_allowance_reached`** the plan includes it but this
  *   month's spend allowance is gone. Waiting *does* fix it, at the
  *   first of next month, so that date is part of the answer.
@@ -35,12 +35,12 @@ export interface PlanGateDetail {
 const DEFAULT_UPGRADE_URL = "/pricing";
 
 const FALLBACK_MESSAGE: Record<PlanGateCode, string> = {
-  plan_upgrade_required: "This feature is part of a paid plan.",
+  plan_upgrade_required: "Your current plan doesn’t include this feature.",
   plan_allowance_reached: "You've used this month's included usage.",
 };
 
 /**
- * A refusal the user can act on by upgrading.
+ * An access notice with a local link to available options.
  *
  * Carries the server's own wording rather than inventing a second
  * phrasing for the same state, plus the reset date when there is one.
@@ -96,7 +96,7 @@ export function planGateFromDetail(detail: unknown): PlanGateError | null {
     asString(body.message) ?? FALLBACK_MESSAGE[body.code],
     retryAt && !Number.isNaN(retryAt.getTime()) ? retryAt : null,
     asString(body.plan),
-    asString(body.upgrade_url) ?? DEFAULT_UPGRADE_URL,
+    DEFAULT_UPGRADE_URL,
   );
 }
 

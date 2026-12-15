@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -32,19 +32,15 @@ from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
     AsyncSession,
     async_sessionmaker,
-    create_async_engine,
 )
 
 import alchymine.db.models  # noqa: F401 — register models with metadata
 from alchymine.api.auth import get_current_user
-from alchymine.api.deps import get_db_session
 from alchymine.api.main import app
 from alchymine.config import get_settings
 from alchymine.db import repository
-from alchymine.db.base import Base
 
 from .conftest import TEST_USER_ID
 
@@ -61,11 +57,6 @@ SELF_KNOWLEDGE_SLUG = "name-the-pattern"
 def _set_encryption_key(monkeypatch: pytest.MonkeyPatch) -> None:
     """A valid Fernet key, so the encrypted column can be written."""
     monkeypatch.setenv("ALCHYMINE_ENCRYPTION_KEY", Fernet.generate_key().decode())
-
-
-async def _create_tables(engine: AsyncEngine) -> None:
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
 
 
 @dataclass
@@ -97,34 +88,8 @@ class Env:
 
 
 @pytest.fixture
-def env() -> Iterator[Env]:
-    """A TestClient wired to an in-memory SQLite engine."""
-    engine = create_async_engine(
-        "sqlite+aiosqlite://",
-        connect_args={"check_same_thread": False},
-        echo=False,
-    )
-    loop = asyncio.new_event_loop()
-    loop.run_until_complete(_create_tables(engine))
-
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
-    async def _override_session() -> AsyncGenerator[AsyncSession, None]:
-        async with factory() as session:
-            try:
-                yield session
-                await session.commit()
-            except Exception:
-                await session.rollback()
-                raise
-
-    app.dependency_overrides[get_db_session] = _override_session
-    try:
-        yield Env(client=TestClient(app), _loop=loop, _factory=factory)
-    finally:
-        app.dependency_overrides.pop(get_db_session, None)
-        loop.run_until_complete(engine.dispose())
-        loop.close()
+def env(api_sessions, api_db_loop) -> Env:
+    return Env(client=TestClient(app), _loop=api_db_loop, _factory=api_sessions)
 
 
 @pytest.fixture
@@ -499,9 +464,7 @@ class TestIdempotency:
         intention = _journal(env.client, "intention")
         reflection = _journal(env.client, "integration")
         _integrate(env.client, practice_log_id=log_id, intention_entry_id=intention)
-        body = _integrate(
-            env.client, practice_log_id=log_id, reflection_entry_id=reflection
-        ).json()
+        body = _integrate(env.client, practice_log_id=log_id, reflection_entry_id=reflection).json()
 
         assert body["intention_entry_id"] == intention
         assert body["reflection_entry_id"] == reflection

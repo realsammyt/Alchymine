@@ -126,7 +126,7 @@ export default function IntelligencePage() {
   const { user } = useAuth();
   const { data: intake } = useIntake(user?.id);
   const hasIntake = !!intake?.fullName && !!intake?.birthDate;
-  const { status: reportStatus } = useReportStatus();
+  const { status: reportStatus } = useReportStatus(user?.id);
 
   const numerology = useApi<NumerologyResponse>(
     hasIntake

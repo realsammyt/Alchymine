@@ -33,6 +33,7 @@ def get_async_engine(
     url: str | None = None,
     *,
     echo: bool = False,
+    hide_parameters: bool = True,
 ) -> AsyncEngine:
     """Create an async SQLAlchemy engine.
 
@@ -42,6 +43,10 @@ def get_async_engine(
         Database URL.  Falls back to the centralized ``Settings.database_url``.
     echo:
         When *True*, emit SQL statements to the log (useful for debugging).
+    hide_parameters:
+        When *True* (the default), suppress SQL bind parameters in engine logs
+        and ``StatementError`` messages so sensitive or pre-encryption values
+        cannot leak into logs (#274).
     """
     db_url = url or get_settings().database_url
 
@@ -52,6 +57,7 @@ def get_async_engine(
 
     kwargs: dict = {
         "echo": echo,
+        "hide_parameters": hide_parameters,
         "connect_args": connect_args,
     }
     if not db_url.startswith("sqlite"):

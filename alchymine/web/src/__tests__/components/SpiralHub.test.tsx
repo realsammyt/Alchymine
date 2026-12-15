@@ -71,10 +71,12 @@ describe("SpiralHub", () => {
     ).toBeInTheDocument();
   });
 
-  it("renders all 10 intention buttons", () => {
+  it("links directly to a purpose experiment and keeps the other nine intention buttons", () => {
     render(<SpiralHub />);
     const buttons = screen.getAllByRole("button");
-    expect(buttons.length).toBe(10);
+    expect(buttons.length).toBe(9);
+    expect(screen.getByRole("link", { name: "I want to find my purpose" })).toHaveAttribute("href", "/purpose");
+    expect(mockGetSpiralRoute).not.toHaveBeenCalled();
   });
 
   it("shows loading state when an intention is clicked", async () => {
@@ -202,7 +204,7 @@ describe("SpiralHub", () => {
       expect(screen.getByText("Generational Wealth")).toBeInTheDocument();
     });
 
-    const link = screen.getByRole("link");
+    const link = screen.getByRole("link", { name: /Generational Wealth/ });
     expect(link).toHaveAttribute("href", "/wealth");
   });
 });

@@ -128,6 +128,69 @@ def sample_personality(sample_big_five: BigFiveScores) -> PersonalityProfile:
     )
 
 
+@pytest.fixture(scope="session")
+def init_sqlite_schema():
+    """Build empty ORM tables once. Each caller supplies its own fresh engine."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.ext.asyncio import AsyncEngine
+
+    import alchymine.db.models  # noqa: F401
+    from alchymine.db.base import Base
+
+    # Dump the schema before any test can insert a row. Replaying the DDL
+    # avoids a round trip through the aiosqlite thread for every table,
+    # index and schema probe. No connections or mutable state are shared.
+    source = create_engine("sqlite://")
+    try:
+        Base.metadata.create_all(source)
+        with source.connect() as conn:
+            schema = "\n".join(conn.connection.driver_connection.iterdump())
+    finally:
+        source.dispose()
+
+    async def initialize(engine: AsyncEngine) -> None:
+        async with engine.connect() as conn:
+            raw = await conn.get_raw_connection()
+            await raw.driver_connection.executescript(schema)
+
+    return initialize
+
+
+@pytest.fixture
+async def database_outage():
+    """Refuse a real SQLAlchemy connection attempt without opening a socket."""
+    from contextlib import contextmanager
+
+    from sqlalchemy import event
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from alchymine.api.deps import get_db_engine, set_db_engine
+
+    broken = create_async_engine("postgresql+asyncpg://")
+    attempted = False
+
+    @event.listens_for(broken.sync_engine, "do_connect")
+    def refuse(*_args):
+        nonlocal attempted
+        attempted = True
+        raise ConnectionRefusedError("Test database unavailable")
+
+    @contextmanager
+    def outage():
+        original = get_db_engine()
+        set_db_engine(broken)
+        try:
+            yield
+        finally:
+            set_db_engine(original)
+        assert attempted, "The operation never tried to connect to the unavailable database"
+
+    try:
+        yield outage()
+    finally:
+        await broken.dispose()
+
+
 @pytest.fixture
 async def cost_meter_db():
     """Point the cost meters and the ledger at fresh, empty in-memory tables.

@@ -1,174 +1,113 @@
 "use client";
 
-import React, { useState, useCallback } from "react";
+import { useEffect, useRef, useState } from "react";
 import Button from "@/components/shared/Button";
+import UpsellNotice from "@/components/shared/UpsellNotice";
+import { PlanGateError } from "@/lib/planGate";
 import type { SupplementQuestion } from "@/lib/questions";
 
 interface SupplementModalProps {
   title: string;
-  description?: string;
+  description: string;
   questions: SupplementQuestion[];
-  loading?: boolean;
-  onSubmit: (responses: Record<string, number | string>) => void;
+  onSubmit: (responses: Record<string, number | string>, narrative: boolean) => Promise<void>;
   onClose: () => void;
 }
 
-const LIKERT_OPTIONS = [
-  { value: 1, label: "Strongly Disagree" },
-  { value: 2, label: "Disagree" },
-  { value: 3, label: "Neutral" },
-  { value: 4, label: "Agree" },
-  { value: 5, label: "Strongly Agree" },
-];
+const scale = ["Strongly disagree", "Disagree", "Neutral", "Agree", "Strongly agree"];
 
-export default function SupplementModal({
-  title,
-  description,
-  questions,
-  loading = false,
-  onSubmit,
-  onClose,
-}: SupplementModalProps) {
-  const [responses, setResponses] = useState<Record<string, number | string>>(
-    {},
-  );
+export default function SupplementModal({ title, description, questions, onSubmit, onClose }: SupplementModalProps) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [responses, setResponses] = useState<Record<string, number | string>>({});
+  const [narrative, setNarrative] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<PlanGateError | string | null>(null);
+  const answered = Object.keys(responses).length;
 
-  const handleLikert = useCallback((id: string, value: number) => {
-    setResponses((prev) => ({ ...prev, [id]: value }));
+  useEffect(() => {
+    const element = dialog.current!;
+    element.showModal();
+    return () => element.close();
   }, []);
 
-  const handleSelect = useCallback((id: string, value: string) => {
-    setResponses((prev) => ({ ...prev, [id]: value }));
-  }, []);
+  function choose(id: string, value: number | string) {
+    setResponses(prev => ({ ...prev, [id]: value }));
+  }
 
-  const answeredCount = Object.keys(responses).length;
-  const totalCount = questions.length;
-  const allAnswered = answeredCount === totalCount;
+  async function save() {
+    if (loading || answered !== questions.length) return;
+    setError(null);
+    setLoading(true);
+    try {
+      await onSubmit(responses, narrative);
+    } catch (err) {
+      setError(err instanceof PlanGateError ? err : "We couldn’t confirm your update. Your answers are still here. Please try again.");
+    } finally {
+      setLoading(false);
+    }
+  }
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      role="dialog"
-      aria-modal="true"
-      aria-label={title}
+    <dialog
+      aria-labelledby="supplement-heading"
+      ref={dialog}
+      onCancel={event => { event.preventDefault(); if (!loading) onClose(); }}
+      className="mx-auto my-auto max-h-[90dvh] w-[92%] max-w-lg overflow-y-auto rounded-2xl bg-surface text-text border border-white/20 backdrop:bg-black/75"
     >
-      <div className="relative w-full max-w-lg max-h-[85vh] overflow-y-auto mx-4 card-surface-elevated rounded-2xl border border-white/[0.08] shadow-2xl">
-        {/* Header */}
-        <div className="sticky top-0 z-10 bg-surface/95 backdrop-blur-md px-6 pt-5 pb-4 border-b border-white/[0.06]">
-          <div className="flex items-center justify-between">
-            <h2 className="font-display text-lg font-light tracking-tight text-text">
-              {title}
-            </h2>
-            <button
-              onClick={onClose}
-              className="p-1.5 rounded-lg hover:bg-white/[0.06] text-text/40 hover:text-text/70 transition-colors"
-              aria-label="Close"
-            >
-              <svg
-                className="w-5 h-5"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <line x1="18" y1="6" x2="6" y2="18" />
-                <line x1="6" y1="6" x2="18" y2="18" />
-              </svg>
-            </button>
-          </div>
-          {description && (
-            <p className="mt-2 text-sm font-body text-text/40 leading-relaxed">
-              {description}
-            </p>
-          )}
-          <div className="mt-3 flex items-center gap-2">
-            <div className="flex-1 h-1.5 bg-white/[0.04] rounded-full overflow-hidden">
-              <div
-                className="h-full bg-gradient-to-r from-primary-dark to-primary rounded-full transition-all duration-500"
-                style={{
-                  width: `${totalCount > 0 ? (answeredCount / totalCount) * 100 : 0}%`,
-                }}
-              />
+      <div className="sticky top-0 bg-surface px-5 py-3 z-10 flex flex-wrap gap-2 items-center justify-between border-b border-white/15">
+        <h2 className="font-display text-2xl" id="supplement-heading">{title}</h2>
+        <button className="p-2 underline text-primary" type="button" onClick={onClose} disabled={loading}>Close</button>
+      </div>
+      <div className="space-y-6 px-5 py-6">
+        <p className="text-text/80">{description}</p>
+        <p className="text-text/80">For each statement, choose from 1 (strongly disagree) to 5 (strongly agree).</p>
+        {questions.map((q, index) => q.type === "likert" ? (
+          <fieldset key={q.id} disabled={loading}>
+            <legend className="mb-3">{index + 1}. {q.text}</legend>
+            <div className="grid grid-cols-5 gap-1">
+              {scale.map((option, i) => (
+                <label key={option} className="min-w-0 cursor-pointer">
+                  <input className="sr-only peer" type="radio" name={q.id} aria-label={String(i + 1) + ". " + option}
+                    checked={responses[q.id] === i + 1} onChange={() => choose(q.id, i + 1)} />
+                  <span aria-hidden="true" className="block text-center rounded-lg py-3 border border-white/40 peer-checked:bg-primary peer-checked:text-bg peer-focus-visible:outline peer-focus-visible:outline-primary peer-focus-visible:outline-offset-2">
+                    {i + 1}
+                  </span>
+                </label>
+              ))}
             </div>
-            <span className="text-xs font-body text-text/30">
-              {answeredCount}/{totalCount}
-            </span>
+          </fieldset>
+        ) : (
+          <label key={q.id} className="block">
+            {index + 1}. {q.text}
+            <select value={responses[q.id] ?? ""} disabled={loading}
+              onChange={event => choose(q.id, event.target.value)}
+              className="mt-3 block w-full p-3 rounded-lg border border-white/40 bg-surface text-base">
+              <option value="" disabled>Choose an option</option>
+              {q.options?.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+            </select>
+          </label>
+        ))}
+        <label className="flex gap-3 items-start">
+          <input type="checkbox" className="mt-1.5 w-5 h-5 shrink-0 accent-primary" checked={narrative} disabled={loading}
+            onChange={event => { setNarrative(event.target.checked); setError(null); }} />
+          <span>Also request an AI reflection
+            <span className="block text-sm mt-1 text-text/80">Optional. Sends creative results to the configured AI service and uses your plan’s allowance. Saving your answers alone is free.</span>
+          </span>
+        </label>
+        {error instanceof PlanGateError && (
+          <div className="space-y-3">
+            <UpsellNotice error={error} />
+            <p>Uncheck the AI reflection to save your answers for free.</p>
           </div>
-        </div>
-
-        {/* Questions */}
-        <div className="px-6 py-5 space-y-6">
-          {questions.map((q, idx) => (
-            <div key={q.id} className="space-y-3">
-              <p className="text-sm font-body text-text/70 leading-relaxed">
-                <span className="text-text/30 font-display text-xs mr-2">
-                  {idx + 1}.
-                </span>
-                {q.text}
-              </p>
-
-              {q.type === "likert" ? (
-                <div className="flex gap-1.5">
-                  {LIKERT_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.value}
-                      onClick={() => handleLikert(q.id, opt.value)}
-                      className={`flex-1 py-2 px-1 rounded-lg text-xs font-body transition-all duration-200 ${
-                        responses[q.id] === opt.value
-                          ? "bg-primary/20 border border-primary/40 text-primary font-medium"
-                          : "bg-white/[0.03] border border-white/[0.06] text-text/40 hover:bg-white/[0.06] hover:text-text/60"
-                      }`}
-                      title={opt.label}
-                    >
-                      {opt.value}
-                    </button>
-                  ))}
-                </div>
-              ) : (
-                <select
-                  value={(responses[q.id] as string) ?? ""}
-                  onChange={(e) => handleSelect(q.id, e.target.value)}
-                  className="w-full px-3 py-2.5 rounded-lg bg-white/[0.03] border border-white/[0.08] text-sm font-body text-text/70 focus:outline-none focus:border-primary/40 focus:ring-1 focus:ring-primary/20 transition-colors"
-                >
-                  <option value="" disabled>
-                    Select...
-                  </option>
-                  {q.options?.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
-          ))}
-        </div>
-
-        {/* Footer */}
-        <div className="sticky bottom-0 bg-surface/95 backdrop-blur-md px-6 py-4 border-t border-white/[0.06] flex items-center justify-between">
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={onClose}
-            disabled={loading}
-          >
-            Cancel
-          </Button>
-          <Button
-            size="sm"
-            onClick={() => onSubmit(responses)}
-            disabled={!allAnswered || loading}
-            loading={loading}
-          >
-            Update Profile
+        )}
+        {typeof error === "string" && <p role="alert" className="text-red-300">{error}</p>}
+        <div className="flex flex-wrap justify-between gap-3 items-center">
+          <span className="text-sm text-text/80">{answered} of {questions.length} answered</span>
+          <Button type="button" onClick={save} disabled={answered !== questions.length} loading={loading}>
+            {loading ? "Saving…" : "Update profile"}
           </Button>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }

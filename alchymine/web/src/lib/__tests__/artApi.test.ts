@@ -9,8 +9,13 @@
 
 import {
   ArtUnavailableError,
+  deleteGeneratedImage,
+  fetchImageBlobUrl,
   generateArt,
   generateBrandLogo,
+  getBrandPalette,
+  listGeneratedImages,
+  listStylePresets,
 } from "../artApi";
 
 function mockResponse(status: number, body?: unknown): Response {
@@ -217,5 +222,63 @@ describe("plan refusals in the art wrappers", () => {
     expect(error).toBeInstanceOf(ArtUnavailableError);
     expect(error.code).toBe("plan_upgrade_required");
     expect(error.upgradeUrl).toBe("/pricing");
+  });
+});
+
+describe("artApi cookie auth transport", () => {
+  const realCreateObjectURL = global.URL.createObjectURL;
+
+  beforeEach(() => {
+    global.URL.createObjectURL = jest.fn(() => "blob:art-test");
+  });
+
+  afterEach(() => {
+    window.localStorage.clear();
+    global.URL.createObjectURL = realCreateObjectURL;
+    jest.restoreAllMocks();
+  });
+
+  it("sends credentials: include without stale localStorage Authorization headers across all art calls", async () => {
+    window.localStorage.setItem("access_token", "stale-account-token");
+
+    const fetchMock = jest
+      .fn()
+      .mockResolvedValueOnce(mockResponse(204))
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        blob: async () => new Blob(["png"]),
+      } as unknown as Response)
+      .mockResolvedValueOnce(mockResponse(200, []))
+      .mockResolvedValueOnce(
+        mockResponse(200, { images: [], limit: 20, offset: 0 }),
+      )
+      .mockResolvedValueOnce(mockResponse(204))
+      .mockResolvedValueOnce(
+        mockResponse(200, {
+          primary: { hex: "#111", name: "Ink" },
+          secondary: { hex: "#222", name: "Slate" },
+          accent: { hex: "#333", name: "Gold" },
+          neutral: { hex: "#444", name: "Mist" },
+        }),
+      )
+      .mockResolvedValueOnce(mockResponse(204));
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    await generateArt({});
+    await fetchImageBlobUrl("img-1");
+    await listStylePresets();
+    await listGeneratedImages();
+    await deleteGeneratedImage("img-1");
+    await getBrandPalette();
+    await generateBrandLogo();
+
+    expect(fetchMock).toHaveBeenCalledTimes(7);
+    for (const [, init] of fetchMock.mock.calls as [string, RequestInit][]) {
+      expect(init.credentials).toBe("include");
+      const headers = (init.headers ?? {}) as Record<string, string>;
+      expect(headers.Authorization).toBeUndefined();
+      expect(headers.authorization).toBeUndefined();
+    }
   });
 });

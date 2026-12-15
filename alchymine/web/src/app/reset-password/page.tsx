@@ -1,15 +1,14 @@
 "use client";
 
 import { FormEvent, Suspense, useState } from "react";
-import { useSearchParams } from "next/navigation";
+import { useEmailCredential } from "@/lib/useEmailCredential";
 import Link from "next/link";
 import Button from "@/components/shared/Button";
 import { MotionReveal } from "@/components/shared/MotionReveal";
 import { resetPassword, friendlyAuthError } from "@/lib/api";
 
 function ResetPasswordForm() {
-  const searchParams = useSearchParams();
-  const token = searchParams.get("token") || "";
+  const [token] = useEmailCredential("token");
 
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -44,6 +43,8 @@ function ResetPasswordForm() {
       setLoading(false);
     }
   }
+
+  if (token === undefined) return <p role="status">Opening your reset link…</p>;
 
   if (success) {
     return (

@@ -152,7 +152,9 @@ class TestTheGateIsWired:
 class TestTheBreakerReachesTheCaller:
     """A capped budget is not a narrative that failed to write."""
 
-    def _run_to_the_narrative(self, client: TestClient, error: Exception):  # noqa: ANN202
+    def _run_to_the_narrative(
+        self, client: TestClient, error: Exception | None = None, *, approved: bool = True
+    ):  # noqa: ANN202
         """Drive the handler past the graph and into the narrative block."""
         profile = MagicMock()
         profile.intake.assessment_responses = {}
@@ -166,7 +168,10 @@ class TestTheBreakerReachesTheCaller:
         graph.invoke.return_value = {"results": {"healing": {}}, "status": "success"}
 
         generator = MagicMock()
-        generator.generate = AsyncMock(side_effect=error)
+        generator.generate = AsyncMock(
+            side_effect=error,
+            return_value=MagicMock(ethics_passed=approved, narrative="A creative idea."),
+        )
 
         with (
             patch(
@@ -204,3 +209,10 @@ class TestTheBreakerReachesTheCaller:
 
         assert response.status_code == 200
         assert response.json()["narrative"] is None
+
+    def test_only_an_approved_narrative_leaves_the_route(self, client: TestClient) -> None:
+        assert self._run_to_the_narrative(client, approved=False).json()["narrative"] is None
+        assert (
+            self._run_to_the_narrative(client, approved=True).json()["narrative"]
+            == "A creative idea."
+        )

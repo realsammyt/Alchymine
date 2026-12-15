@@ -1,9 +1,10 @@
 # ============================================================================
 # Alchymine — Deploy Overlay (GHCR pre-built images)
-# Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.deploy.yml up -d
+# Follow docs/operations/purpose-release.md for the environment and upgrade order.
 #
-# Replaces `build:` with `image:` directives so compose pulls pre-built images
-# from GitHub Container Registry instead of building locally on the droplet.
+# Pins release images. Use --no-build to avoid compiling on the droplet.
+# The optional legacy-pdf profile requires its own local build. New releases
+# use the worker for PDFs and no longer publish the separate renderer.
 # Requires DEPLOY_VERSION env var (e.g. "0.5.0").
 # ============================================================================
 
@@ -16,6 +17,3 @@ services:
 
   worker:
     image: ghcr.io/realsammyt/alchymine-worker:${DEPLOY_VERSION:?DEPLOY_VERSION must be set}
-
-  pdf-service:
-    image: ghcr.io/realsammyt/alchymine-pdf:${DEPLOY_VERSION:?DEPLOY_VERSION must be set}

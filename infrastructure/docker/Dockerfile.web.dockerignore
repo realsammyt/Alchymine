@@ -1,0 +1,18 @@
+# Copy only the web build inputs. Never bake workstation settings, caches,
+# reports, or browser credentials into a local or published image.
+**
+!alchymine/web/package.json
+!alchymine/web/package-lock.json
+!alchymine/web/next.config.mjs
+!alchymine/web/postcss.config.js
+!alchymine/web/tailwind.config.ts
+!alchymine/web/tsconfig.json
+!alchymine/web/.eslintrc.json
+!alchymine/web/src/**
+!alchymine/web/public/**
+**/__tests__
+**/*.test.*
+**/.env*
+**/*.secret
+**/*.key
+**/*.pem

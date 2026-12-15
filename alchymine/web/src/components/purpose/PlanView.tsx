@@ -1,0 +1,235 @@
+"use client";
+
+import { useState } from "react";
+import Link from "next/link";
+import type { PurposeExperiment, PurposePath } from "@/lib/purpose";
+import { anchorDayLabel, parseDayKey } from "@/lib/localDay";
+import { purposeText, reviewCalendar } from "@/lib/purposeExport";
+import { countPublicEvent } from "@/lib/publicMetrics";
+import ShareLink from "@/components/public/ShareLink";
+import WaitlistForm from "@/components/public/WaitlistForm";
+import { EXPERIMENT_LIMIT, CHECKIN_LIMIT } from "@/lib/purposeStorage";
+import { Evidence, History } from "./Reflection";
+import { confirmExit, PageTitle, primary, subtle, underline } from "./PurposeUi";
+
+import { download } from "@/lib/download";
+export function BackupCopy({ raw }: { raw: string }) {
+  return (
+    <div>
+      <button type="button" className={underline} onClick={() => {
+        download("browser-copy.txt", "text/plain;charset=utf-8", raw);
+      }}>Download original file</button>
+      <p className="path-hint">This file may contain private notes. Only download your own work.</p>
+    </div>
+  );
+}
+
+export function TextCopy({ path, label = "Download plan and notes", guest = false }: { path: PurposePath; label?: string; guest?: boolean }) {
+  return (
+    <button className={underline} type="button"
+      onClick={() => {
+        download("my-purpose-path.txt", "text/plain;charset=utf-8", purposeText(path));
+        if (guest) countPublicEvent("plan_download");
+      }}>
+      {label}
+    </button>
+  );
+}
+
+function Takeaway({ path, current, guest }: { path: PurposePath; current: PurposeExperiment; guest: boolean }) {
+  const [failedDay, setFailedDay] = useState<string | null>(null);
+
+  function downloadReview() {
+    try {
+      download("review.ics", "text/calendar;charset=utf-8", reviewCalendar(current.review_day));
+      setFailedDay(null);
+    } catch {
+      setFailedDay(current.review_day);
+    }
+  }
+
+  return (
+    <section className="path-takeaway" aria-labelledby="takeaway-title">
+      <h2 id="takeaway-title">Take it with you</h2>
+      {!current.review && <>
+        <button type="button" className={underline} onClick={downloadReview}>
+          Add review to calendar
+        </button>
+        {failedDay === current.review_day ? (
+          <p className="path-hint" role="alert">
+            We couldn’t create the calendar file. Try again or add a reminder for {anchorDayLabel(parseDayKey(current.review_day))} in your calendar.
+          </p>
+        ) : (
+          <p className="path-hint">Open the .ics file in your calendar. Only the review date and a general prompt are included.</p>
+        )}
+      </>}
+      <TextCopy path={path} guest={guest} />
+      <p className="path-hint">This text file includes all your experiments and personal notes. Keep it somewhere private.</p>
+      <ShareLink path="/purpose" className={underline} />
+      <p className="path-hint">This shares a link to a blank exercise. Your answers stay private.</p>
+    </section>
+  );
+}
+
+function Support({ experiment }: { experiment: PurposeExperiment }) {
+  const blocked = experiment.checkins.at(-1)?.outcome === "blocked";
+  return (
+    <section className="path-support">
+      <h2>{blocked ? "If starting felt hard" : "Tools for this experiment"}</h2>
+      <p className="path-hint">
+        {blocked ? "Try the smaller version, or choose a skill that fits the time you have." : "You can use these separately. Practice totals only count the practices you log there."}
+      </p>
+      <div className="path-actions">
+        <Link href="/healing#skills" className={underline}>Find a short skill</Link>
+        <Link href="/practice" className={underline}>Today’s practice</Link>
+        <Link href="/journey" className={underline}>See my journey</Link>
+      </div>
+    </section>
+  );
+}
+
+interface Props {
+  day: string;
+  path: PurposePath;
+  member: boolean;
+  device: boolean;
+  onCheckIn: (day: string) => void;
+  onReview: () => void;
+  onEdit: () => void;
+  onNext: (fresh: boolean) => void;
+  onKeep?: () => void;
+  onRemove: () => void;
+  saving: boolean;
+}
+
+export default function PlanView({
+  day, member, device, path, onCheckIn, onReview, onEdit, onNext, onKeep, onRemove, saving,
+}: Props) {
+  const current = path.experiments[path.experiments.length - 1];
+  const { review, checkins } = current;
+  const today = checkins.find((entry) => entry.day === day);
+  const due = day >= current.review_day || checkins.length >= CHECKIN_LIMIT;
+  const dateSafe = day >= (checkins.at(-1)?.day ?? current.start_day);
+  const decision = review?.decision;
+  return (
+    <div className="path-spread">
+      <div className="path-leaf path-stack">
+        <p className="path-caption">Experiment {path.experiments.length} · {current.value}</p>
+        <PageTitle>{review ? {
+          keep: "A direction to keep exploring",
+          adjust: "Something to try differently",
+          release: "A lesson to take with you",
+        }[review.decision] : "Your purpose path"}</PageTitle>
+        <blockquote className="path-direction">{current.direction}</blockquote>
+        {review ? (
+          <section className="path-stack">
+            <h2>What you learned</h2>
+            <p className="path-writing">{review.learning}</p>
+            {path.experiments.length < EXPERIMENT_LIMIT ? (
+              <>
+                <p className="path-hint">{decision === "release"
+                  ? "You’ve set this experiment aside. Come back when there’s something else you want to explore."
+                  : decision === "adjust"
+                    ? "Keep the parts that helped and change one thing for your next try. You can edit the whole plan."
+                    : "Keep the plan for another week or change it as you go. Your check-ins will start fresh."}</p>
+                <div className="path-actions">
+                  {decision !== "release" && <button type="button" disabled={saving} className={primary} onClick={() => onNext(false)}>
+                    {decision === "keep" ? "Plan another week" : "Adapt this plan"}
+                  </button>}
+                  <button type="button" disabled={saving} className={decision === "release" ? primary : subtle} onClick={() => onNext(true)}>Explore a new direction</button>
+                </div>
+              </>
+            ) : <p>You’ve kept 52 experiments. Download your history before clearing the path to make room for more.</p>}
+          </section>
+        ) : (
+          <section className="path-plan">
+            <h2>{current.minutes} minutes · {current.cue}</h2>
+            <p className="path-action">{current.action}</p>
+            <dl>
+              <dt>If time is tight</dt><dd>{current.fallback}</dd>
+              <dt>Look for this</dt><dd>{current.signal}</dd>
+              <dt>{due ? "Ready to look back" : "Look back on"}</dt>
+              <dd>{anchorDayLabel(parseDayKey(current.review_day))}</dd>
+            </dl>
+            {dateSafe ? (
+              <fieldset disabled={saving} className="path-actions">
+                {(!due || today) && <button className={due ? subtle : primary} type="button" onClick={() => onCheckIn(day)}>
+                  {today ? "Edit today’s check-in" : "Check in"}
+                </button>}
+                <button className={due ? primary : subtle} type="button" onClick={onReview}>Review experiment</button>
+                {due && !today && checkins.length < CHECKIN_LIMIT && <button className={subtle} type="button" onClick={() => onCheckIn(day)}>Check in</button>}
+                <button className={underline} type="button" onClick={onEdit}>Edit plan</button>
+              </fieldset>
+            ) : <p role="status">This path has a later date than today. Check your device’s date before adding an entry.</p>}
+          </section>
+        )}
+        {!member && !device && (
+          <section className="path-reminder">
+            <h2>Keep this path?</h2>
+            <p>Leaving this page will clear it. {onKeep
+              ? "A browser copy is readable by anyone using this browser, even after you sign out."
+              : "Download a private copy if you’d like to keep it. The saved path already in this browser will stay untouched."}</p>
+            <div className="path-actions">
+              {onKeep && <button className={subtle} type="button" disabled={saving} onClick={onKeep}>Keep in this browser</button>}
+              <a className={underline} href="#takeaway-title">Download options</a>
+            </div>
+          </section>
+        )}
+        {!member && device && (
+          <section className="path-reminder">
+            <h2>Want this on another device?</h2>
+            <p>Sign in or use a beta invitation. You’ll get to preview your browser copy and decide whether to save it to your account.</p>
+            <div className="path-actions">
+              <Link className={underline} href="/login?from=purpose">Sign in</Link>
+              <Link className={underline} href="/signup?from=purpose">Use an invitation</Link>
+            </div>
+          </section>
+        )}
+        {current.moment && (
+          <section className="path-origin">
+            <h2>The moment you started from</h2>
+            <p className="path-writing">{current.moment}</p>
+          </section>
+        )}
+        {(!!checkins.length || review) && (
+          <section>
+            <h2>{review ? "What you tried" : "Your check-ins"}</h2>
+            {review && <p className="path-writing">{current.action}</p>}
+            <Evidence experiment={current} onEdit={review || saving ? undefined : onCheckIn} />
+          </section>
+        )}
+        <History experiments={path.experiments.slice(0, -1)} />
+        {member && <Support experiment={current} />}
+        <div className="path-privacy">
+          <p>{member ? "Saved to your account and encrypted at rest." : device ? "Saved only in this browser. Anyone using it can read this path." : "Only on this page."}</p>
+          <button type="button" disabled={saving} className={underline} onClick={onRemove}>Clear my path</button>
+        </div>
+      </div>
+      <aside className="path-margin">
+        <div className="path-landscape" aria-hidden="true" />
+        <Takeaway path={path} current={current} guest={!member} />
+        {!member && (
+          <section className="path-takeaway" aria-labelledby="guest-access">
+            <h2 id="guest-access">Want to save across devices?</h2>
+            <p className="path-hint">Request a beta invitation. You can keep using this exercise for free. Joining won’t save or send your plan.</p>
+            <p className="path-hint">
+              Curious about future plans? You can{" "}
+              <Link className={underline} href="/pricing" target="_blank" rel="noopener noreferrer">
+                compare access options<span className="sr-only"> (opens a new tab)</span>
+              </Link>{" "}
+              and choose one before you join.
+            </p>
+            <WaitlistForm buttonLabel="Join waitlist" />
+            {!device && <>
+              <p className="path-hint">Already invited? Download your plan before leaving. An unsaved plan won’t follow you when you sign in.</p>
+              <div className="path-actions">
+                <Link className={underline} href="/login?from=purpose" onClick={confirmExit}>Sign in</Link>
+                <Link className={underline} href="/signup?from=purpose" onClick={confirmExit}>Use an invitation</Link>
+              </div>
+            </>}
+          </section>
+        )}
+      </aside>
+    </div>
+  );
+}

@@ -3,14 +3,7 @@
 import { usePathname } from "next/navigation";
 
 import { useChatOverlay } from "@/contexts/ChatContext";
-
-const PUBLIC_PAGES = [
-  "/",
-  "/login",
-  "/signup",
-  "/forgot-password",
-  "/reset-password",
-];
+import { isStandalonePage } from "@/lib/pageLayout";
 
 export default function ContentWrapper({
   children,
@@ -19,9 +12,8 @@ export default function ContentWrapper({
 }) {
   const pathname = usePathname();
   const { mode } = useChatOverlay();
-  const isPublic = PUBLIC_PAGES.includes(pathname);
 
-  if (isPublic) {
+  if (isStandalonePage(pathname)) {
     return <>{children}</>;
   }
 
@@ -29,7 +21,7 @@ export default function ContentWrapper({
 
   return (
     <div
-      className={`lg:ml-64 pt-14 pb-16 lg:pt-0 lg:pb-0 min-h-screen transition-[margin] duration-300 ease-in-out ${splitMargin}`}
+      className={`lg:ml-64 pt-14 pb-[calc(5rem+env(safe-area-inset-bottom))] lg:pt-0 lg:pb-0 min-h-screen transition-[margin] duration-300 ease-in-out ${splitMargin}`}
     >
       {children}
     </div>

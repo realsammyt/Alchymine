@@ -18,7 +18,6 @@ env:
 
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
   # ──────────────────────────────────────────────
@@ -75,28 +74,11 @@ jobs:
         run: mypy alchymine/ --install-types --non-interactive || true
 
       - name: Run mypy
-        id: mypy
-        run: |
-          set +e
-          mypy alchymine/ scripts/ --show-error-codes 2>&1 | tee mypy-output.txt
-          MYPY_RC=${PIPESTATUS[0]}
-          set -e
-          echo "rc=$MYPY_RC" >> $GITHUB_OUTPUT
-          exit $MYPY_RC
+        run: mypy alchymine/ scripts/ --show-error-codes
 
-      - name: Post mypy results to PR
-        if: failure() && github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          {
-            echo "**mypy (Python 3.12)** exited ${{ steps.mypy.outputs.rc }}"
-            echo ""
-            echo '```'
-            tail -50 mypy-output.txt 2>/dev/null || echo "No output captured"
-            echo '```'
-          } > /tmp/pr-comment.md
-          gh pr comment ${{ github.event.pull_request.number }} --body-file /tmp/pr-comment.md || true
+      - name: Point to the failed type check
+        if: failure()
+        run: echo "Check [the mypy job]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) for the failing step." >> "$GITHUB_STEP_SUMMARY"
 
   # ──────────────────────────────────────────────
   # Test Python: pytest with coverage (matrix)
@@ -131,39 +113,25 @@ jobs:
         run: python -m alchymine.agents.quality.ethics_check
 
       - name: Collect and run tests
-        id: pytest
         env:
           CELERY_ALWAYS_EAGER: "true"
-        run: |
-          set +e
-          python -m pytest tests/ -v --tb=long --junitxml=junit-results.xml 2>&1 | tee pytest-output.txt
-          PYTEST_RC=${PIPESTATUS[0]}
-          set -e
-          echo "rc=$PYTEST_RC" >> $GITHUB_OUTPUT
-          exit $PYTEST_RC
+        # Keep each file on one worker so its module fixtures run once.
+        run: >-
+          python -m pytest tests/ -v --tb=short --durations=25
+          -n 2 --dist loadfile --max-worker-restart=0
+          -W error::pytest.PytestUnhandledThreadExceptionWarning
+          --junitxml=junit-results.xml
 
-      - name: Post test results to PR
-        if: failure() && github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          {
-            echo "**pytest (Python ${{ matrix.python-version }})** exited ${{ steps.pytest.outputs.rc }}"
-            echo ""
-            echo '```'
-            tail -100 pytest-output.txt 2>/dev/null || echo "No output captured"
-            echo '```'
-          } > /tmp/pr-comment.md
-          gh pr comment ${{ github.event.pull_request.number }} --body-file /tmp/pr-comment.md || true
+      - name: Point to the failed test job
+        if: failure()
+        run: echo "Check [the Python ${{ matrix.python-version }} job]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) for the failing step." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: test-results-python-${{ matrix.python-version }}
-          path: |
-            junit-results.xml
-            pytest-output.txt
+          path: junit-results.xml
           retention-days: 7
 
   # ──────────────────────────────────────────────
@@ -198,7 +166,7 @@ jobs:
         run: npm ci
 
       - name: Run tests
-        run: npm test -- --ci --coverage --passWithNoTests
+        run: npm test -- --ci --coverage --runInBand
 
       - name: Build
         run: npm run build
@@ -208,6 +176,14 @@ jobs:
 
       - name: Type check
         run: npm run type-check
+
+      - name: Verify the built guest journey, accessibility and sharing boundaries
+        working-directory: tests/e2e
+        timeout-minutes: 8
+        run: |
+          npm ci --ignore-scripts
+          npx --no-install playwright install --with-deps --only-shell chromium
+          npm test
 
   # ──────────────────────────────────────────────
   # Final gate: all checks must pass

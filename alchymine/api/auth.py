@@ -16,9 +16,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import bcrypt
+import jwt
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
-from jose import JWTError, jwt
+from jwt import PyJWTError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -146,7 +147,7 @@ def decode_token(token: str) -> dict:
     try:
         payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
         return payload
-    except JWTError as exc:
+    except PyJWTError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Could not validate credentials",
@@ -157,32 +158,20 @@ def decode_token(token: str) -> dict:
 # ─── FastAPI Dependencies ─────────────────────────────────────────────────
 
 
-async def get_current_user(
+def decode_access_credentials(
     request: Request,
-    bearer_token: str | None = Depends(oauth2_scheme),
+    bearer_token: str | None,
 ) -> dict:
-    """FastAPI dependency that extracts the current user from a bearer token or cookie.
+    """Extract and validate an access JWT from the Bearer header or cookie.
 
     Checks the ``Authorization: Bearer`` header first. If absent, falls back to
     reading the ``access_token`` httpOnly cookie so cookie-based auth works
     transparently alongside legacy header-based clients.
 
-    Parameters
-    ----------
-    request:
-        The incoming HTTP request (used to read cookies).
-    bearer_token:
-        The JWT bearer token extracted from the Authorization header, or None.
-
-    Returns
-    -------
-    dict
-        The decoded token payload containing at least ``sub`` (user ID).
-
-    Raises
-    ------
-    HTTPException
-        If no valid token is found in either the header or cookie.
+    Performs cryptographic and claim validation only (no database query), so
+    ``get_current_user``, ``get_current_admin``, ``get_current_account``, and
+    the session bootstrap endpoint share one decoding path without issuing a
+    second DB read per request.
     """
     token = bearer_token or request.cookies.get("access_token")
     if not token:
@@ -198,13 +187,112 @@ async def get_current_user(
             detail="Invalid token type",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    user_id: str | None = payload.get("sub")
-    if user_id is None:
+    user_id = payload.get("sub")
+    if not isinstance(user_id, str) or not user_id.strip():
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Could not validate credentials",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    return payload
+
+
+_decode_access_credentials = decode_access_credentials
+
+
+async def load_active_user_by_id(
+    user_id: str, db: AsyncSession, *, hold_account: bool = False
+) -> User:
+    """Load the active ``User`` row for a decoded ``sub`` claim in one query."""
+    lookup = select(User).where(User.id == user_id)
+    if hold_account:
+        # PostgreSQL FOR SHARE keeps a concurrent account deletion or
+        # disable from crossing the report insert. Readers can coexist.
+        lookup = lookup.with_for_update(read=True)
+    result = await db.execute(lookup)
+    user = result.scalar_one_or_none()
+
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not found",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is disabled",
+        )
+
+    return user
+
+
+async def _load_active_user(
+    request: Request,
+    bearer_token: str | None,
+    db: AsyncSession,
+) -> User:
+    """Decode access credentials and load the active ``User`` row in one query."""
+    payload = decode_access_credentials(request, bearer_token)
+    creates_report = request.method == "POST" and request.url.path == "/api/v1/reports"
+    return await load_active_user_by_id(payload["sub"], db, hold_account=creates_report)
+
+
+async def get_current_user(
+    request: Request,
+    bearer_token: str | None = Depends(oauth2_scheme),
+    db: AsyncSession = Depends(get_db_session),
+) -> dict:
+    """FastAPI dependency that extracts and DB-verifies the current user.
+
+    Checks the ``Authorization: Bearer`` header first. If absent, falls back to
+    reading the ``access_token`` httpOnly cookie so cookie-based auth works
+    transparently alongside legacy header-based clients.
+
+    Re-verifies that the ``users`` row named by ``sub`` still exists and is
+    active so an otherwise-valid token for a deleted or disabled account fails
+    authentication and cannot recreate a profile row (#319).
+
+    Parameters
+    ----------
+    request:
+        The incoming HTTP request (used to read cookies).
+    bearer_token:
+        The JWT bearer token extracted from the Authorization header, or None.
+    db:
+        Async database session used to verify account existence and status.
+
+    Returns
+    -------
+    dict
+        The decoded token payload containing at least ``sub`` (user ID).
+
+    Raises
+    ------
+    HTTPException
+        401 if no valid token is found or the user row no longer exists;
+        403 if the account is disabled.
+    """
+    payload = _decode_access_credentials(request, bearer_token)
+    user_id: str = payload["sub"]
+
+    result = await db.execute(select(User.is_active).where(User.id == user_id))
+    is_active = result.scalar_one_or_none()
+
+    if is_active is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not found",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if not is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is disabled",
+        )
+
     return payload
 
 
@@ -219,32 +307,18 @@ async def get_current_admin(
     """FastAPI dependency that requires the current user to be an active admin.
 
     Re-reads the User from the database on every request to ensure admin
-    status hasn't been revoked since the JWT was issued.
+    status hasn't been revoked since the JWT was issued. Uses the shared
+    lightweight credential decoder so only one DB read runs per request.
 
     Returns the full User ORM object.
 
     Raises
     ------
     HTTPException
-        401 if not authenticated, 403 if not an active admin.
+        401 if not authenticated or user no longer exists, 403 if disabled
+        or not an admin.
     """
-    payload = await get_current_user(request, bearer_token)
-    user_id = payload.get("sub")
-
-    result = await db.execute(select(User).where(User.id == user_id))
-    user = result.scalar_one_or_none()
-
-    if user is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User not found",
-        )
-
-    if not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Account is disabled",
-        )
+    user = await _load_active_user(request, bearer_token, db)
 
     if not user.is_admin:
         raise HTTPException(
@@ -301,9 +375,11 @@ async def get_current_account(
 ) -> Account:
     """FastAPI dependency returning the caller's entitlement snapshot.
 
-    The DB-backed sibling of :func:`get_current_admin`, minus the admin
-    requirement. ``get_current_user`` stays JWT-only and never touches the
-    database, which is why there is nowhere on it to hang an entitlement.
+    The entitlement-aware sibling of :func:`get_current_admin`, minus the
+    admin requirement. Uses the shared lightweight credential decoder and
+    performs a single DB read per request to load the active account row,
+    while :func:`get_current_user` returns only the verified JWT payload
+    after checking that the account still exists and is active.
 
     The plan is read from Postgres on every gated request, never from the
     token. Access tokens live 30 minutes and refresh tokens 7 days, so a plan
@@ -320,23 +396,7 @@ async def get_current_account(
         401 if the token is missing, invalid, or names a user that no longer
         exists; 403 if the account is disabled.
     """
-    payload = await get_current_user(request, bearer_token)
-    user_id = payload.get("sub")
-
-    result = await db.execute(select(User).where(User.id == user_id))
-    user = result.scalar_one_or_none()
-
-    if user is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User not found",
-        )
-
-    if not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Account is disabled",
-        )
+    user = await _load_active_user(request, bearer_token, db)
 
     # Attribute everything this request goes on to do to this user. The LLM
     # egress sites have no request and no session, so this ContextVar is the

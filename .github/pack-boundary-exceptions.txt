@@ -39,7 +39,6 @@
 # footprint, not to clear a failing build.
 #
 # STATUS: DRAFT, generated 2026-08-18 from the seed denylist. Awaiting Tyler.
-2c1cf53acaa307f31e94ad74a00df125af4546489b1f76341e6e240ec3784169 alchymine/web/src/app/about/page.tsx
 7b25985c034d7be5ed384baa0ac0b4c1ba68343a96884ac018f8f5f52b3624bf alchymine/engine/healing/breathwork.py
 7c0264cfee1a290ea4fa9a311cc4b7a0a4acfc2fb13beb8e2591291921758a78 alchymine/engine/healing/breathwork.py
 7c0264cfee1a290ea4fa9a311cc4b7a0a4acfc2fb13beb8e2591291921758a78 alchymine/engine/healing/modalities.py

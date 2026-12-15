@@ -882,6 +882,10 @@ def _creative_dna(state: CoordinatorState) -> CoordinatorState:
             assessment = request_data.get("assessment_responses", {})
             dna_items = {k: v for k, v in assessment.items() if k.startswith("dna_")}
             if dna_items:
+                # These two choices travel with the six scaled questions.
+                for key in ("creative_peak", "primary_sensory_mode"):
+                    if key in assessment:
+                        dna_items[key] = assessment[key]
                 dna = assess_creative_dna(dna_items)
                 results["creative_dna"] = dna.model_dump()
             else:

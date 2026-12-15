@@ -1,0 +1,13 @@
+{
+  "name": "alchymine-browser-checks",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "playwright test",
+    "install-browser": "playwright install --only-shell chromium"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@playwright/test": "1.66.0"
+  }
+}

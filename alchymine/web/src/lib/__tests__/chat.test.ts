@@ -12,7 +12,12 @@
  * assertions are about the parser rather than about the hook above it.
  */
 
-import { ChatError, ChatInterruptedError, streamChat } from "../chat";
+import {
+  ChatError,
+  ChatInterruptedError,
+  fetchChatHistory,
+  streamChat,
+} from "../chat";
 
 /**
  * A `Response` whose body reads back *frames* in order, one network read
@@ -309,5 +314,38 @@ describe("streamChat unsaved signal", () => {
 
     expect(chunks).toEqual(["kept"]);
     expect(lastOutcome).toBe("done");
+  });
+});
+
+describe("chat cookie auth transport", () => {
+  afterEach(() => {
+    window.localStorage.clear();
+  });
+
+  it("sends credentials: include without stale localStorage Authorization headers", async () => {
+    window.localStorage.setItem("access_token", "stale-account-token");
+
+    const fetchMock = jest
+      .fn()
+      .mockResolvedValueOnce(sseResponse(["data: ok\n\n", "event: done\ndata: \n\n"]))
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => [],
+      } as unknown as Response);
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    for await (const _chunk of streamChat({ message: "hi", system_key: null })) {
+      // drain
+    }
+    await fetchChatHistory("healing");
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const [, init] of fetchMock.mock.calls as [string, RequestInit][]) {
+      expect(init.credentials).toBe("include");
+      const headers = (init.headers ?? {}) as Record<string, string>;
+      expect(headers.Authorization).toBeUndefined();
+      expect(headers.authorization).toBeUndefined();
+    }
   });
 });

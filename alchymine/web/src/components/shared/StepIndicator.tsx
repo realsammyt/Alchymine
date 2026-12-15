@@ -38,7 +38,7 @@ export default function StepIndicator({
                     ? "bg-primary border-primary text-bg"
                     : isCurrent
                       ? "bg-primary/20 border-primary/40 text-primary glow-gold"
-                      : "bg-white/[0.03] border-white/[0.08] text-text/30"
+                      : "bg-white/[0.03] border-white/[0.08] text-text/75"
                 }`}
                 aria-current={isCurrent ? "step" : undefined}
               >
@@ -67,7 +67,7 @@ export default function StepIndicator({
                     ? "text-primary"
                     : isCurrent
                       ? "text-primary font-medium"
-                      : "text-text/30"
+                      : "text-text/75"
                 }`}
               >
                 {step.label}

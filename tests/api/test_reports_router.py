@@ -13,6 +13,7 @@ import os
 os.environ["CELERY_ALWAYS_EAGER"] = "true"
 
 import importlib  # noqa: E402
+import json  # noqa: E402
 import logging  # noqa: E402
 from unittest.mock import AsyncMock, patch  # noqa: E402
 
@@ -63,6 +64,11 @@ async def engine():
     )
     async with eng.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+    async with async_sessionmaker(eng)() as session:
+        from alchymine.db.models import User
+
+        session.add(User(id="user-1", email="registered@example.com", is_active=True))
+        await session.commit()
     yield eng
     async with eng.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
@@ -123,6 +129,13 @@ def _valid_report_payload() -> dict:
 
 class TestPostReports:
     """Tests for POST /api/v1/reports."""
+
+    def test_report_cannot_cross_accounts_during_a_session_switch(self, client: TestClient) -> None:
+        body = {**_valid_report_payload(), "user_id": "another-session"}
+        response = client.post("/api/v1/reports", json=body)
+        assert response.status_code == 409
+        assert "another-session" not in response.text
+        assert client.get("/api/v1/reports/user/user-1").json()["count"] == 0
 
     def test_post_returns_202(self, client: TestClient) -> None:
         """POST should return 202 Accepted."""
@@ -384,28 +397,21 @@ class TestOrphanReportOwnership:
 
     _ENDPOINTS = ("/status", "", "/html", "/pdf")
 
-    def test_post_without_user_row_sets_created_by_sub(self, client: TestClient, engine) -> None:
-        """POST /reports stores the JWT sub even when no user row exists."""
-        resp = client.post("/api/v1/reports", json=_valid_report_payload())
+    def test_post_without_user_row_sets_created_by_sub(self, client, engine):
+        """An externally authenticated account can lack a local foreign key."""
+        _run(engine, lambda session: repository.delete_profile(session, _TEST_USER_ID))
+        with patch("alchymine.api.routers.reports.generate_report_task") as task:
+            resp = client.post("/api/v1/reports", json=_valid_report_payload())
         assert resp.status_code == 202
         report_id = resp.json()["id"]
-
-        from alchymine.db.base import get_async_session_factory
-        from alchymine.workers.tasks import _run_async
-
-        async def _fetch():
-            factory = get_async_session_factory(engine)
-            async with factory() as sess:
-                return await repository.get_report(sess, report_id)
-
-        report = _run_async(_fetch())
-        assert report is not None
-        assert report.user_id is None  # no user row — orphan report
+        task.delay.assert_called_once_with(report_id)
+        report = _run(engine, lambda db: repository.get_report(db, report_id))
+        assert report.user_id is None
         assert report.created_by_sub == _TEST_USER_ID
 
-    def test_post_with_user_row_sets_created_by_sub(self, seeded_client, engine) -> None:
+    def test_post_with_user_row_sets_created_by_sub(self, client, engine) -> None:
         """created_by_sub is ALWAYS set, even when user_id is also set."""
-        resp = seeded_client.post("/api/v1/reports", json=_valid_report_payload())
+        resp = client.post("/api/v1/reports", json=_valid_report_payload())
         assert resp.status_code == 202
         report_id = resp.json()["id"]
 
@@ -470,19 +476,6 @@ class TestOrphanReportOwnership:
 # ── Intake persistence via POST /reports ─────────────────────────────
 
 
-@pytest_asyncio.fixture
-async def seeded_client(engine, client):
-    """Client with a pre-seeded User row so update_layer can find it."""
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    async with factory() as sess:
-        from alchymine.db.models import User
-
-        user = User(id=_TEST_USER_ID, email="test@example.com", password_hash="hashed")  # noqa: S106
-        sess.add(user)
-        await sess.commit()
-    return client
-
-
 def _intake_report_payload() -> dict:
     """Return a report payload with full intake data including assessment responses."""
     return {
@@ -503,9 +496,9 @@ def _intake_report_payload() -> dict:
 class TestIntakePersistence:
     """Tests for intake data persistence side-effect of POST /reports."""
 
-    def test_post_reports_persists_intake_to_db(self, seeded_client, engine) -> None:
+    def test_post_reports_persists_intake_to_db(self, client, engine) -> None:
         """POST /reports should persist intake data to the intake_data table."""
-        resp = seeded_client.post("/api/v1/reports", json=_intake_report_payload())
+        resp = client.post("/api/v1/reports", json=_intake_report_payload())
         assert resp.status_code == 202
 
         import asyncio
@@ -529,17 +522,31 @@ class TestIntakePersistence:
 
         asyncio.get_event_loop().run_until_complete(_verify())
 
-    def test_post_reports_without_user_row_still_returns_202(self, client: TestClient) -> None:
-        """POST /reports should return 202 even if intake persist fails (no user row)."""
-        resp = client.post("/api/v1/reports", json=_valid_report_payload())
-        assert resp.status_code == 202
+    def test_post_refuses_account_disabled_after_plan_check(self, client, engine) -> None:
+        from sqlalchemy import update
+        from alchymine.db.models import User
+
+        _run(
+            engine,
+            lambda db: db.execute(
+                update(User).where(User.id == _TEST_USER_ID).values(is_active=False)
+            ),
+        )
+        with patch("alchymine.api.routers.reports.generate_report_task") as task:
+            assert client.post("/api/v1/reports", json=_valid_report_payload()).status_code == 403
+        task.delay.assert_not_called()
 
     def test_post_reports_intake_persist_logs_on_failure(
         self, client: TestClient, caplog: pytest.LogCaptureFixture
     ) -> None:
         """When intake persist fails (no user row), it should log a warning."""
         payload = _intake_report_payload()
-        with caplog.at_level(logging.WARNING, logger="alchymine.api.routers.reports"):
+        with (
+            patch(
+                "alchymine.api.routers.reports.repository.update_layer", side_effect=LookupError()
+            ),
+            caplog.at_level(logging.WARNING, logger="alchymine.api.routers.reports"),
+        ):
             resp = client.post("/api/v1/reports", json=payload)
         assert resp.status_code == 202
         assert any("not found in DB" in r.message for r in caplog.records)
@@ -594,16 +601,260 @@ class TestIntakePersistence:
         # the status before we check.  The key assertion is the row exists.
         assert report.status in ("pending", "generating", "complete", "failed")
 
-    def test_intake_retrievable_via_profile_after_report(self, seeded_client, engine) -> None:
+    def test_intake_retrievable_via_profile_after_report(self, client, engine) -> None:
         """After POST /reports, GET /profile/{id} should return saved intake data."""
         payload = _intake_report_payload()
-        resp = seeded_client.post("/api/v1/reports", json=payload)
+        resp = client.post("/api/v1/reports", json=payload)
         assert resp.status_code == 202
 
-        profile_resp = seeded_client.get(f"/api/v1/profile/{_TEST_USER_ID}")
+        profile_resp = client.get(f"/api/v1/profile/{_TEST_USER_ID}")
         assert profile_resp.status_code == 200
         data = profile_resp.json()
         assert data["intake"] is not None, "Intake should be present in profile"
         assert data["intake"]["full_name"] == "Test User"
         assert data["intake"]["birth_date"] == "1990-05-15"
         assert data["intake"]["assessment_responses"] == {"bf_e1": 4, "bf_e2": 3, "bf_a1": 5}
+
+
+# ── Private delivery and dispatch failures (#342) ────────────────────────
+
+_DISPATCH_FAILED = "Report generation could not be started. Please try again in a moment."
+# Values from _intake_report_payload() that must never leave the encrypted row.
+_PRIVATE = ("Test User", "1990-05-15", "Portland", "Generate my report")
+
+
+def _run(engine, fn):
+    """Run ``fn(session)`` against the test DB from sync test code."""
+    from alchymine.db.base import get_async_session_factory
+    from alchymine.workers.tasks import _run_async
+
+    async def _go():
+        async with get_async_session_factory(engine)() as sess:
+            out = await fn(sess)
+            await sess.commit()
+            return out
+
+    return _run_async(_go())
+
+
+class TestReportPrivacy:
+    def test_account_deletion_removes_legacy_and_current_reports_only_for_the_owner(
+        self, client, engine
+    ):
+        _seed_report(engine, "owned", user_id=_TEST_USER_ID, created_by_sub=_TEST_USER_ID)
+        _seed_report(engine, "old", user_id=None, created_by_sub=_TEST_USER_ID)
+        _seed_report(engine, "unrelated", user_id=None, created_by_sub=_OTHER_USER_ID)
+        assert client.delete(f"/api/v1/profile/{_TEST_USER_ID}").status_code == 200
+        for rid in ("owned", "old"):
+            assert _run(engine, lambda db: repository.get_report(db, rid)) is None
+        assert _run(engine, lambda db: repository.get_report(db, "unrelated")) is not None
+
+    def test_status_listing_and_access_checks_never_open_report_bodies(self, client, engine):
+        from sqlalchemy import event
+
+        _seed_report(engine, "owned", user_id=_TEST_USER_ID, created_by_sub=_TEST_USER_ID)
+        _seed_report(engine, "other", user_id=None, created_by_sub=_OTHER_USER_ID)
+        statements = []
+
+        def record_query(conn, cursor, statement, parameters, context, executemany):
+            if "FROM reports" in statement:
+                statements.append(statement)
+
+        event.listen(engine.sync_engine, "before_cursor_execute", record_query)
+        try:
+            assert client.get("/api/v1/reports/owned/status").status_code == 200
+            assert client.get(f"/api/v1/reports/user/{_TEST_USER_ID}").status_code == 200
+            for suffix in ("", "/status", "/pdf", "/html"):
+                denied = client.get(f"/api/v1/reports/other{suffix}")
+                assert denied.status_code == 403
+                assert denied.headers["cache-control"] == "no-store"
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", record_query)
+        assert len(statements) >= 6
+        for column in ("user_input", "user_profile", "result", "html_content", "pdf_data"):
+            assert not any("reports." + column in statement for statement in statements)
+
+    def test_invalid_report_never_reflects_intake(self, client):
+        response = client.post(
+            "/api/v1/reports", json={"intake": {"birth_date": "private-raw-text"}}
+        )
+        assert response.status_code == 422
+        assert "private-raw-text" not in response.text
+        assert response.headers["cache-control"] == "no-store"
+
+    def test_failed_legacy_row_does_not_expose_raw_errors(self, client, engine):
+        _seed_report(engine, "old", user_id=None, created_by_sub=_TEST_USER_ID)
+        _run(
+            engine,
+            lambda db: repository.update_report_status(
+                db, "old", "failed", error="private-raw-text"
+            ),
+        )
+        for path in ("old", f"user/{_TEST_USER_ID}"):
+            response = client.get("/api/v1/reports/" + path)
+            assert response.status_code == 200
+            assert "private-raw-text" not in response.text
+            assert "generation failed" in response.text
+
+    def test_diagnostics_require_an_administrator(self, client):
+        response = client.get("/api/v1/reports/diagnose")
+        assert response.status_code == 401
+        assert response.headers["cache-control"] == "no-store"
+
+    @pytest.mark.parametrize("queues, status", [(["celery"], 503), (["reports"], 200), (None, 503)])
+    def test_diagnostic_requires_a_live_report_consumer_and_scrubs_failures(
+        self, client, engine, queues, status
+    ):
+        from alchymine.api.auth import get_current_admin
+        from alchymine.workers.celery_app import celery_app
+        from sqlalchemy import func, select
+        from alchymine.db.models import Report
+
+        with (
+            patch.dict(app.dependency_overrides, {get_current_admin: lambda: object()}),
+            patch.object(celery_app.control, "inspect") as inspect,
+        ):
+            check = inspect.return_value.active_queues
+            if queues is None:
+                check.side_effect = RuntimeError("private-broker-url")
+            else:
+                check.return_value = {"private-worker-name": [{"name": q} for q in queues]}
+            response = client.get("/api/v1/reports/diagnose")
+        assert response.status_code == status
+        assert "private-" not in response.text
+        assert response.headers["cache-control"] == "no-store"
+        assert _run(engine, lambda db: db.scalar(select(func.count()).select_from(Report))) == 0
+
+
+class TestPrivateDelivery:
+    """POST /reports keeps private input out of the queue and fails clearly."""
+
+    def test_queues_only_the_id_and_keeps_the_input_encrypted(self, client, engine):
+        from sqlalchemy import text
+
+        from alchymine.workers.celery_app import celery_app
+
+        with patch("alchymine.api.routers.reports.generate_report_task") as task:
+            resp = client.post("/api/v1/reports", json=_intake_report_payload())
+        assert resp.status_code == 202
+        report_id = resp.json()["id"]
+        task.delay.assert_called_once_with(report_id)
+
+        # The message Celery would publish for that call, headers included.
+        call = task.delay.call_args
+        message = celery_app.amqp.as_task_v2(
+            "task-1", "alchymine.workers.tasks.generate_report", args=call.args, kwargs=call.kwargs
+        )
+        wire = json.dumps([message.headers, message.body], default=str)
+        assert not [value for value in _PRIVATE if value in wire]
+
+        raw = _run(
+            engine,
+            lambda s: s.execute(
+                text("SELECT user_input, user_profile FROM reports WHERE id = :id"),
+                {"id": report_id},
+            ),
+        ).one()
+        assert not [value for value in _PRIVATE if value in str(raw)]
+
+        report = _run(engine, lambda s: repository.get_report(s, report_id))
+        assert report.user_input == "Generate my report"
+        assert report.user_profile["full_name"] == "Test User"
+        assert report.user_profile["intentions"] == ["career", "money"]
+
+    def test_dispatch_failure_is_a_clear_retryable_503(self, client):
+        from kombu.exceptions import OperationalError
+
+        with patch("alchymine.api.routers.reports.generate_report_task") as task:
+            task.delay.side_effect = OperationalError("redis://:hunter2@redis:6379 refused")
+            resp = client.post("/api/v1/reports", json=_valid_report_payload())
+
+        assert resp.status_code == 503
+        assert resp.headers["Retry-After"] == "30"
+        assert resp.json() == {"detail": _DISPATCH_FAILED}
+        # The owner sees a failed row with the same generic text, never the driver's.
+        reports = client.get(f"/api/v1/reports/user/{_TEST_USER_ID}").json()["reports"]
+        assert [(r["status"], r["error"]) for r in reports] == [("failed", _DISPATCH_FAILED)]
+        assert "hunter2" not in resp.text + json.dumps(reports)
+
+    def test_dispatch_failure_never_overwrites_a_report_already_running(self, client, engine):
+        def _picked_up_then_raise(report_id: str) -> None:
+            # The job reached a worker, then the publish call still failed.
+            _run(engine, lambda s: repository.update_report_status(s, report_id, "generating"))
+            raise OSError("publish confirm lost")
+
+        with patch("alchymine.api.routers.reports.generate_report_task") as task:
+            task.delay.side_effect = _picked_up_then_raise
+            resp = client.post("/api/v1/reports", json=_valid_report_payload())
+
+        assert resp.status_code == 503
+        reports = client.get(f"/api/v1/reports/user/{_TEST_USER_ID}").json()["reports"]
+        assert [(r["status"], r["error"]) for r in reports] == [("generating", None)]
+
+    def test_profile_sync_failure_never_blocks_the_launch(self, client):
+        """Regression: a failed rollback after a failed intake sync used to skip dispatch."""
+        with (
+            patch(
+                "alchymine.api.routers.reports.repository.update_layer",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("intake sync failed"),
+            ),
+            patch.object(
+                AsyncSession, "rollback", new_callable=AsyncMock, side_effect=RuntimeError("gone")
+            ),
+            patch("alchymine.api.routers.reports.generate_report_task") as task,
+        ):
+            resp = client.post("/api/v1/reports", json=_intake_report_payload())
+
+        assert resp.status_code == 202
+        task.delay.assert_called_once_with(resp.json()["id"])
+
+    def test_owner_reads_encrypted_and_pre_encryption_reports(self, client, engine):
+        from sqlalchemy import text
+
+        from alchymine.db.models import Report
+
+        result = {"request_id": "r-1", "coordinator_results": []}
+
+        async def _seed(s):
+            s.add(
+                Report(
+                    id="enc-1",
+                    status="complete",
+                    created_by_sub=_TEST_USER_ID,
+                    user_input="q",
+                    result=result,
+                    pdf_data=b"%PDF-1.4 new",
+                )
+            )
+            s.add(
+                Report(
+                    id="enc-foreign",
+                    status="complete",
+                    created_by_sub=_OTHER_USER_ID,
+                    user_input="q",
+                    result=result,
+                    pdf_data=b"%PDF-1.4 theirs",
+                )
+            )
+            await s.execute(
+                text(
+                    "INSERT INTO reports (id, report_type, status, created_by_sub, user_input,"
+                    " result, pdf_data) VALUES ('old-1', 'full', 'complete', :sub, 'q', :res, :pdf)"
+                ),
+                {"sub": _TEST_USER_ID, "res": json.dumps(result), "pdf": b"%PDF-1.4 old"},
+            )
+
+        _run(engine, _seed)
+
+        for report_id, pdf in (("enc-1", b"%PDF-1.4 new"), ("old-1", b"%PDF-1.4 old")):
+            assert client.get(f"/api/v1/reports/{report_id}").json()["result"] == result
+            html = client.get(f"/api/v1/reports/{report_id}/html")
+            assert html.status_code == 200
+            assert "gAAAAA" not in html.text
+            assert client.get(f"/api/v1/reports/{report_id}/pdf").content == pdf
+
+        for suffix in ("", "/html", "/pdf"):
+            foreign = client.get(f"/api/v1/reports/enc-foreign{suffix}")
+            assert foreign.status_code == 403
+            assert "theirs" not in foreign.text

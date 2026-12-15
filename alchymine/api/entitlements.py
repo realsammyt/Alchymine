@@ -9,16 +9,14 @@ and it renders as a 503 wait state.
 
 **This module** owns what is specific to one account: whether their plan
 includes a paid surface at all, and whether this month's allowance is
-spent. It renders 402 or 429 with an upgrade url, because a quota
-rejection is a sales moment rather than a fault. The frontend switches on
-``detail.code`` and shows these yellow, never red.
+spent. A 402 or 429 points to the plan comparison. The frontend reads
+``detail.code`` and shows a status notice. Paid plans may still be in preview.
 
 Two orderings here are load-bearing:
 
 - **Entitlement is checked before the meter.** Free has an allowance of
   zero, so an allowance-first gate would tell a free user they had used
-  up the nothing they were given. Upgrading is the answer, so 402 is the
-  answer.
+  up the nothing they were given. Send a 402 for this case.
 - **``meter_unavailable`` is re-raised, not converted.** An unreadable
   counter still blocks the call, but it is our outage and not this
   user's budget, so it stays on the 503 path instead of becoming an
@@ -48,9 +46,7 @@ from alchymine.llm.attribution import set_surface
 
 logger = logging.getLogger(__name__)
 
-# Where a refused user goes to fix it. Sent in the body rather than
-# hardcoded in the frontend so the path can move without a redeploy of
-# both halves.
+# Stable plan comparison route for all clients.
 UPGRADE_URL = "/pricing"
 
 CODE_UPGRADE_REQUIRED = "plan_upgrade_required"
@@ -244,27 +240,27 @@ class PlanGate:
 # bytes. Do not go looking for surface='report' rows in the ledger.
 require_report = PlanGate(
     "report",
-    upgrade_message="Full reports are part of a paid plan. Upgrade to generate yours.",
-    allowance_message="You've used this month's included reports. Upgrade to keep going.",
+    upgrade_message="Your current plan doesn't include full reports.",
+    allowance_message="You've reached this month's shared allowance.",
 )
 require_report_download = PlanGate(
     "report",
-    upgrade_message="Report downloads are part of a paid plan. Upgrade to get the PDF.",
+    upgrade_message="Your current plan doesn't include report downloads.",
 )
 require_chat = PlanGate(
     "chat",
-    upgrade_message="Coaching chat is part of a paid plan. Upgrade to start a conversation.",
-    allowance_message="You've used this month's included coaching. Upgrade to keep going.",
+    upgrade_message="Your current plan doesn't include coaching chat.",
+    allowance_message="You've reached this month's shared allowance.",
 )
 require_art = PlanGate(
     "art",
-    upgrade_message="Image generation is part of a paid plan. Upgrade to make yours.",
-    allowance_message="You've used this month's included images. Upgrade to keep going.",
+    upgrade_message="Your current plan doesn't include image generation.",
+    allowance_message="You've reached this month's shared allowance.",
 )
 require_brand_logo = PlanGate(
     "brand_logo",
-    upgrade_message="Logo generation is part of a paid plan. Upgrade to make yours.",
-    allowance_message="You've used this month's included images. Upgrade to keep going.",
+    upgrade_message="Your current plan doesn't include logo generation.",
+    allowance_message="You've reached this month's shared allowance.",
 )
 
 # The sixth paid surface, which the design's chokepoint table missed
@@ -280,6 +276,6 @@ require_brand_logo = PlanGate(
 # exactly what it generates and the ledger should not grow a synonym.
 require_profile_narrative = PlanGate(
     "report_narrative",
-    upgrade_message="Rewriting a narrative is part of a paid plan. Upgrade to refresh yours.",
-    allowance_message="You've used this month's included narrative writing. Upgrade to keep going.",
+    upgrade_message="Your current plan doesn't include a new narrative.",
+    allowance_message="You've reached this month's shared allowance.",
 )

@@ -15,12 +15,6 @@ import {
 
 const API_BASE = (process.env.NEXT_PUBLIC_API_URL ?? "") + "/api/v1";
 
-function authHeaders(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  const token = window.localStorage.getItem("access_token");
-  return token ? { Authorization: `Bearer ${token}` } : {};
-}
-
 export interface ArtGenerateRequest {
   style_preset?: string | null;
   user_prompt_extension?: string | null;
@@ -166,9 +160,9 @@ export async function generateArt(
 ): Promise<ArtGenerateResponse | null> {
   const res = await fetch(`${API_BASE}/art/generate`, {
     method: "POST",
+    credentials: "include",
     headers: {
       "Content-Type": "application/json",
-      ...authHeaders(),
     },
     body: JSON.stringify(body),
   });
@@ -186,10 +180,9 @@ export async function generateArt(
 /**
  * Build the absolute URL for fetching a previously generated image.
  *
- * Useful when wiring an `<img src=...>` tag — the image GET endpoint
- * returns raw bytes so it can be used directly as an image source. The
- * Authorization header still applies if the deployment uses cookie auth
- * the browser will automatically include credentials.
+ * The image GET endpoint requires cookie authentication, so callers in the
+ * browser should fetch bytes via `fetchImageBlobUrl(imageId)` with
+ * `credentials: "include"` rather than relying on an Authorization header.
  */
 export function artImageUrl(imageId: string): string {
   return `${API_BASE}/art/${imageId}`;
@@ -199,9 +192,8 @@ export function artImageUrl(imageId: string): string {
  * Fetch protected image bytes for a given image id and return a
  * browser-local object URL pointing at the blob.
  *
- * The backend image GET endpoint requires the same Bearer auth as
- * every other API call, so an `<img src="/api/v1/art/..">` tag will
- * 401. Callers should instead:
+ * The backend image GET endpoint authenticates via the httpOnly session
+ * cookie (`credentials: "include"`), so callers should:
  *
  * 1. Call `fetchImageBlobUrl(imageId)`
  * 2. Assign the returned string to `<img src>`
@@ -215,7 +207,6 @@ export async function fetchImageBlobUrl(
 ): Promise<string | null> {
   const url = artImageUrl(imageId);
   const res = await fetch(url, {
-    headers: { ...authHeaders() },
     credentials: "include",
   });
   if (!res.ok) return null;
@@ -239,7 +230,7 @@ export interface StylePreset {
  */
 export async function listStylePresets(): Promise<StylePreset[]> {
   const res = await fetch(`${API_BASE}/art/presets`, {
-    headers: { ...authHeaders() },
+    credentials: "include",
   });
   if (!res.ok) {
     throw new Error(`listStylePresets failed (${res.status})`);
@@ -276,7 +267,7 @@ export async function listGeneratedImages(
     offset: String(offset),
   });
   const res = await fetch(`${API_BASE}/art/list?${params.toString()}`, {
-    headers: { ...authHeaders() },
+    credentials: "include",
   });
   if (!res.ok) {
     throw new Error(`listGeneratedImages failed (${res.status})`);
@@ -293,7 +284,7 @@ export async function listGeneratedImages(
 export async function deleteGeneratedImage(imageId: string): Promise<boolean> {
   const res = await fetch(`${API_BASE}/art/${imageId}`, {
     method: "DELETE",
-    headers: { ...authHeaders() },
+    credentials: "include",
   });
   if (res.status === 204) return true;
   if (res.status === 404) return false;
@@ -320,7 +311,7 @@ export interface BrandPalette {
  */
 export async function getBrandPalette(): Promise<BrandPalette> {
   const res = await fetch(`${API_BASE}/art/brand/palette`, {
-    headers: { ...authHeaders() },
+    credentials: "include",
   });
   if (!res.ok) {
     const message = await res.text().catch(() => "");
@@ -348,9 +339,9 @@ export interface BrandLogoResponse {
 export async function generateBrandLogo(): Promise<BrandLogoResponse | null> {
   const res = await fetch(`${API_BASE}/art/brand/logo`, {
     method: "POST",
+    credentials: "include",
     headers: {
       "Content-Type": "application/json",
-      ...authHeaders(),
     },
   });
 

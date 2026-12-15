@@ -33,33 +33,10 @@ def _script_head() -> str:
 
 
 @pytest.fixture
-def fresh_migration_engine(tmp_path, monkeypatch):
-    """Create a fresh SQLite DB, run all Alembic migrations, and return the engine."""
-    db_path = tmp_path / "test_migrations.db"
-    # Use aiosqlite driver for async Alembic env.py
-    async_url = f"sqlite+aiosqlite:///{db_path}"
-    sync_url = f"sqlite:///{db_path}"
-
-    # Override DATABASE_URL so env.py uses our test DB
-    monkeypatch.setenv("DATABASE_URL", async_url)
-
-    from alembic import command
-    from alembic.config import Config
-
-    import alchymine
-
-    pkg_root = os.path.dirname(os.path.dirname(alchymine.__file__))
-    ini_path = os.path.join(pkg_root, "alembic.ini")
-
-    cfg = Config(ini_path)
-    cfg.set_main_option("sqlalchemy.url", async_url)
-
-    # Run all migrations on the fresh DB
-    command.upgrade(cfg, "head")
-
-    engine = create_engine(sync_url)
-    yield engine
-    engine.dispose()
+def fresh_migration_engine(migration_db):
+    """Inspect a private copy of the complete upgrade from an empty DB."""
+    engine, _ = migration_db("head")
+    return engine
 
 
 @pytest.fixture
@@ -210,7 +187,7 @@ class TestMigrationCompleteness:
 class TestStampAndUpgrade:
     """Simulate the production scenario: DB created by create_all(), stamp at 0008, upgrade."""
 
-    def test_stamp_then_upgrade_adds_pdf_data(self, tmp_path, monkeypatch):
+    def test_stamp_then_upgrade_adds_pdf_data(self, tmp_path, monkeypatch, migration_config):
         """Stamping at 0008 then upgrading to head adds pdf_data to reports."""
         db_path = tmp_path / "test_stamp.db"
         async_url = f"sqlite+aiosqlite:///{db_path}"
@@ -253,13 +230,8 @@ class TestStampAndUpgrade:
 
         # Step 2: Stamp at 0008 (what deploy script does)
         from alembic import command
-        from alembic.config import Config
 
-        import alchymine
-
-        pkg_root = os.path.dirname(os.path.dirname(alchymine.__file__))
-        ini_path = os.path.join(pkg_root, "alembic.ini")
-        cfg = Config(ini_path)
+        cfg = migration_config
         cfg.set_main_option("sqlalchemy.url", async_url)
 
         command.stamp(cfg, "0008")

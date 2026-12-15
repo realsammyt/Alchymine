@@ -207,7 +207,7 @@ export default function ChatBubble() {
         type="button"
         aria-label="Open chat"
         onClick={openChat}
-        className="fixed top-3 right-4 z-50 flex h-12 w-12 items-center justify-center rounded-full bg-gradient-to-br from-primary to-secondary shadow-lg shadow-black/30 transition-transform hover:scale-105 active:scale-95 lg:top-4 lg:right-6"
+        className="fixed top-2 right-16 z-50 flex h-10 w-10 items-center justify-center rounded-full bg-gradient-to-br from-primary to-secondary shadow-lg shadow-black/30 transition-transform hover:scale-105 active:scale-95 lg:top-4 lg:right-6 lg:h-12 lg:w-12"
       >
         <svg
           aria-hidden

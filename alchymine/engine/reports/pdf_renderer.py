@@ -162,7 +162,9 @@ class PDFRenderer:
             async with async_playwright() as p:
                 browser = await p.chromium.launch(headless=True)
                 try:
-                    page = await browser.new_page()
+                    # The report template uses inline styles and data URIs.
+                    # Personal content never needs scripts or network access.
+                    page = await browser.new_page(java_script_enabled=False, offline=True)
                     await page.set_content(html_content, wait_until="networkidle")
 
                     pdf_bytes = await page.pdf(

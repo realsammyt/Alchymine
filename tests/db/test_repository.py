@@ -270,6 +270,64 @@ async def test_create_profile_on_existing_user_does_not_raise(
     assert user.intake.full_name == "Legacy Entry Point"
 
 
+@pytest.mark.asyncio
+async def test_create_or_update_profile_disallow_create_user_rejects_missing_user(
+    session: AsyncSession,
+) -> None:
+    """allow_create_user=False refuses to create a bare users row (#319)."""
+    with pytest.raises(LookupError, match="No user with id"):
+        await create_or_update_profile(
+            session,
+            full_name="Ghost User",
+            birth_date=date(1990, 1, 2),
+            intention="career",
+            user_id="missing-user-319",
+            allow_create_user=False,
+        )
+
+    assert await get_profile(session, "missing-user-319") is None
+
+
+@pytest.mark.asyncio
+async def test_create_or_update_profile_disallow_create_user_requires_user_id(
+    session: AsyncSession,
+) -> None:
+    """allow_create_user=False requires an explicit user_id."""
+    with pytest.raises(ValueError, match="user_id is required"):
+        await create_or_update_profile(
+            session,
+            full_name="No ID User",
+            birth_date=date(1990, 1, 2),
+            intention="career",
+            user_id=None,
+            allow_create_user=False,
+        )
+
+
+@pytest.mark.asyncio
+async def test_create_or_update_profile_disallow_create_user_updates_existing_user(
+    session: AsyncSession,
+) -> None:
+    """allow_create_user=False writes intake onto an existing registered account."""
+    await _seed_user_row(session, "existing-user-319")
+
+    user, created = await create_or_update_profile(
+        session,
+        full_name="Existing Account",
+        birth_date=date(1990, 1, 2),
+        intention="career",
+        user_id="existing-user-319",
+        allow_create_user=False,
+    )
+
+    assert created is False
+    assert user.id == "existing-user-319"
+    assert user.email == "existing-user-319@example.com"
+    assert user.plan == "beta"
+    assert user.intake is not None
+    assert user.intake.full_name == "Existing Account"
+
+
 # ─── get_profile ────────────────────────────────────────────────────────
 
 

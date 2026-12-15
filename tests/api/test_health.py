@@ -1,84 +1,81 @@
-"""Tests for health check endpoint."""
+"""Health checks and a small set of API smoke tests with no live services."""
 
 from __future__ import annotations
 
-import os
+from collections.abc import Iterator
+from unittest.mock import AsyncMock, patch
 
-os.environ.setdefault("CELERY_ALWAYS_EAGER", "true")
+import pytest
+import redis.asyncio as aioredis
+from fastapi.testclient import TestClient
 
-import pytest  # noqa: E402
-import pytest_asyncio  # noqa: E402
-from cryptography.fernet import Fernet  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
-from sqlalchemy.ext.asyncio import (  # noqa: E402
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
-
-import alchymine.db.models  # noqa: F401,E402
-from alchymine.api.deps import get_db_session, set_db_engine  # noqa: E402
-from alchymine.api.main import app  # noqa: E402
-from alchymine.db.base import Base  # noqa: E402
-from alchymine.workers.tasks import _set_task_engine  # noqa: E402
-
-
-@pytest.fixture(autouse=True)
-def _set_encryption_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ensure a valid Fernet key is available."""
-    key = Fernet.generate_key().decode()
-    monkeypatch.setenv("ALCHYMINE_ENCRYPTION_KEY", key)
-
-
-@pytest_asyncio.fixture
-async def engine():
-    """Create an in-memory SQLite engine and initialise the schema."""
-    eng = create_async_engine(
-        "sqlite+aiosqlite://",
-        connect_args={"check_same_thread": False},
-        echo=False,
-    )
-    async with eng.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    yield eng
-    async with eng.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
-    await eng.dispose()
+from alchymine.api.deps import get_db_engine
+from alchymine.api.main import app
+from alchymine.db.models import User
+from alchymine.workers.tasks import _set_task_engine
 
 
 @pytest.fixture
-def client(engine) -> TestClient:
-    """Provide a TestClient wired to the in-memory SQLite engine."""
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+def client(api_sessions, api_db_loop) -> Iterator[TestClient]:
+    async def seed() -> None:
+        async with api_sessions() as session:
+            session.add(User(id="user-1", email="registered@example.com", is_active=True))
+            await session.commit()
 
-    async def _override_session():
-        async with factory() as session:
-            try:
-                yield session
-                await session.commit()
-            except Exception:
-                await session.rollback()
-                raise
-
-    app.dependency_overrides[get_db_session] = _override_session
-    set_db_engine(engine)
-    _set_task_engine(engine)
-
-    yield TestClient(app)
-
-    app.dependency_overrides.clear()
-    set_db_engine(None)
-    _set_task_engine(None)
+    api_db_loop.run_until_complete(seed())
+    _set_task_engine(get_db_engine())
+    try:
+        yield TestClient(app)
+    finally:
+        _set_task_engine(None)
 
 
-def test_health_check(client: TestClient) -> None:
+@pytest.fixture
+def redis_client():
+    # Keep the real client's async context manager and close path. No socket
+    # is opened because the only command is stubbed before entering it.
+    redis = aioredis.from_url("redis://127.0.0.1:1")
+    with (
+        patch("redis.asyncio.from_url", return_value=redis),
+        patch.object(redis, "ping", new_callable=AsyncMock) as ping,
+        patch.object(redis, "aclose", wraps=redis.aclose) as close,
+    ):
+        yield redis
+        ping.assert_awaited_once()
+        close.assert_awaited_once()
+
+
+def test_health_check(client: TestClient, redis_client) -> None:
     response = client.get("/health")
-    # 200 when DB+Redis are available, 503 when degraded (e.g. test env)
-    assert response.status_code in (200, 503)
+    assert response.status_code == 200
     data = response.json()
-    assert data["status"] in ("healthy", "degraded")
+    assert data["status"] == "healthy"
+    assert data["db"] == data["redis"] == "ok"
     assert data["service"] == "alchymine-api"
     assert "version" in data
+
+
+@pytest.mark.parametrize("failed", ["db", "redis"])
+def test_unavailable_service_is_identified_without_logging_its_details(
+    client: TestClient, redis_client, failed: str, caplog
+):
+    marker = "private-host-in-driver-error"
+    error = ConnectionError(marker)
+    if failed == "redis":
+        redis_client.ping.side_effect = error
+        response = client.get("/health")
+    else:
+        with patch("alchymine.api.deps.get_db_engine", side_effect=error):
+            response = client.get("/health")
+
+    assert response.status_code == 503
+    data = response.json()
+    assert data["status"] == "degraded"
+    assert data[failed] == "unavailable"
+    assert data["redis" if failed == "db" else "db"] == "ok"
+    assert marker not in response.text
+    assert marker not in caplog.text
+    assert "ConnectionError" in caplog.text
 
 
 def test_numerology_endpoint_exists(client: TestClient) -> None:

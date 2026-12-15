@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useEffect, FormEvent } from "react";
+import { useState, useEffect, useRef, FormEvent } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/lib/AuthContext";
 import { getProfile, saveIntake } from "@/lib/api";
@@ -201,8 +202,15 @@ function IntentionIcon({
 }
 
 export default function IntakePage() {
+  const { user } = useAuth();
+  return <IntakeForm key={user?.id} />;
+}
+
+function IntakeForm() {
   const router = useRouter();
   const { user } = useAuth();
+  const edited = useRef(false);
+  const zoneEdited = useRef(false);
   const [formData, setFormData] = useState<IntakeFormData>({
     fullName: "",
     birthDate: "",
@@ -215,6 +223,11 @@ export default function IntakePage() {
   const [errors, setErrors] = useState<
     Partial<Record<keyof IntakeFormData | "intentions", string>>
   >({});
+  // True once the saved profile, or its absence, is known. Until then an
+  // empty optional field may just be unloaded, so it must not clear a saved one.
+  const [profileKnown, setProfileKnown] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   // Auto-detect the browser timezone after mount (avoids SSR mismatch).
   // A saved or user-chosen zone is never overwritten.
@@ -227,8 +240,10 @@ export default function IntakePage() {
   // Pre-fill from saved profile (enables cross-device sync)
   useEffect(() => {
     if (!user?.id) return;
+    let active = true;
     getProfile(user.id)
       .then((profile) => {
+        if (!active || edited.current || profile.id !== user.id) return;
         if (profile.intake) {
           setFormData((prev) => ({
             ...prev,
@@ -254,14 +269,12 @@ export default function IntakePage() {
               : prev.wealthContext,
           }));
         }
+        setProfileKnown(true);
       })
       .catch((err) => {
-        // 404 = no saved profile yet, which is normal for new users.
-        // Other errors (500, network) should be logged for debugging.
-        if (err?.status !== 404) {
-          console.warn("Failed to load profile:", err);
-        }
+        if (active && err?.status === 404) setProfileKnown(true);
       });
+    return () => { active = false; };
   }, [user?.id]);
 
   function validate(): boolean {
@@ -282,9 +295,9 @@ export default function IntakePage() {
     return Object.keys(newErrors).length === 0;
   }
 
-  function handleSubmit(e: FormEvent) {
+  async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!validate()) return;
+    if (saving || !validate()) return;
 
     // Build wealth_context only if any field is filled
     const wc = formData.wealthContext;
@@ -308,37 +321,32 @@ export default function IntakePage() {
         }
       : null;
 
-    // Store in sessionStorage for the assessment page to pick up.
-    // Include `intention` (primary) for backward compat with report creation.
-    sessionStorage.setItem(
-      "alchymine_intake",
-      JSON.stringify({
-        ...formData,
-        intention: formData.intentions[0],
-        wealth_context,
-      }),
-    );
-
-    // Persist to server profile for cross-device sync and durability.
-    // Best-effort — don't block navigation if the API call fails.
-    if (user?.id) {
-      saveIntake(user.id, {
-        full_name: formData.fullName,
+    // Avoid clearing optional values the person never saw. A save is a
+    // deliberate action: leave the form intact until the server confirms it.
+    if (!user?.id) return;
+    const optional = (value: string) => value || (profileKnown ? null : undefined);
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await saveIntake(user.id, {
+        full_name: formData.fullName.trim(),
         birth_date: formData.birthDate,
-        birth_time: formData.birthTime || null,
-        birth_timezone: formData.birthTimezone || null,
-        birth_city: formData.birthCity || null,
+        birth_time: optional(formData.birthTime),
+        birth_timezone: profileKnown || zoneEdited.current
+          ? optional(formData.birthTimezone)
+          : undefined,
+        birth_city: optional(formData.birthCity),
         intention: formData.intentions[0],
         intentions: formData.intentions,
         ...(wealth_context ? { wealth_context } : {}),
-      }).catch((err) => {
-        console.warn(
-          "Failed to save intake to server (will retry on report submit):",
-          err,
-        );
       });
+    } catch {
+      setSaveError(
+        "We couldn't save your details just now. Everything you entered is still here, so you can try again.",
+      );
+      setSaving(false);
+      return;
     }
-
     router.push("/discover/assessment");
   }
 
@@ -356,15 +364,26 @@ export default function IntakePage() {
               Let&apos;s <span className="text-gradient-gold">Begin</span>
             </h1>
             <hr className="rule-gold my-5 max-w-[80px] mx-auto" />
-            <p className="text-text/40 font-body leading-relaxed">
-              Tell us a bit about yourself. This information powers the
-              deterministic engines behind your profile.
+            <p className="text-text/75 font-body leading-relaxed">
+              Save your details for a profile and optional full report. You can
+              also start with a free summary without sharing your birth details.
             </p>
+            <Link href="/discover/assessment" className="mt-2 min-h-11 inline-flex items-center text-primary-light underline underline-offset-4">
+              Skip these details and start the questions
+            </Link>
           </div>
         </MotionReveal>
 
         <MotionReveal delay={0.15}>
-          <form onSubmit={handleSubmit} className="space-y-6">
+          <form onSubmit={handleSubmit} className="space-y-6"
+            onChangeCapture={(event) => {
+              edited.current = true;
+              if ((event.target as HTMLElement).id === "birthTimezone") zoneEdited.current = true;
+            }}
+            onClickCapture={(event) => {
+              if ((event.target as HTMLElement).closest("button")) edited.current = true;
+            }}
+          >
             {/* Full Name */}
             <div>
               <label
@@ -773,8 +792,21 @@ export default function IntakePage() {
 
             {/* Submit */}
             <div className="pt-4">
-              <Button type="submit" size="lg" className="w-full">
-                Continue to Assessment
+              {saveError && (
+                <p
+                  role="alert"
+                  className="mb-3 text-sm font-body text-primary-dark"
+                >
+                  {saveError}
+                </p>
+              )}
+              <Button
+                type="submit"
+                size="lg"
+                className="w-full"
+                loading={saving}
+              >
+                Save and continue to assessment
                 <svg
                   className="w-4 h-4"
                   viewBox="0 0 24 24"

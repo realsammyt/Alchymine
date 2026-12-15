@@ -13,28 +13,38 @@ Endpoints:
 - ``GET    /admin/analytics/overview``       — Aggregate platform stats.
 - ``GET    /admin/analytics/users``          — Daily new-user counts.
 - ``GET    /admin/usage``                    — Spend, gate state, and top spenders.
+- ``GET    /admin/waitlist``                 — Paginated waitlist entries (oldest first for pending).
+- ``POST   /admin/waitlist/lookup``          — Private exact case-insensitive email lookup.
+- ``POST   /admin/waitlist/invite``          — Reserve and invite pending waitlist entries.
+- ``DELETE /admin/waitlist/{entry_id}``      — Remove a waitlist entry without revoking codes.
+- ``GET    /admin/growth``                   — Funnel tallies, waitlist and signups by period.
 """
 
 from __future__ import annotations
 
 import logging
 import secrets
-from datetime import UTC, datetime, timedelta
+from collections import Counter
+from datetime import UTC, date, datetime, time, timedelta
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import Case, asc, case, desc, func, literal, select
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, EmailStr, Field
+from sqlalchemy import Case, asc, case, desc, func, literal, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute, selectinload
 
 from alchymine.api.auth import get_current_admin
 from alchymine.api.deps import get_db_session
+from alchymine.api.scrubbed import ScrubbedRoute
 from alchymine.config import get_settings
 from alchymine.db.models import (
     AdminAuditLog,
     FeedbackEntry,
+    GrowthDailyCount,
     InviteCode,
     JournalEntry,
+    PurposePath,
     Report,
     UsageRecord,
     User,
@@ -267,6 +277,7 @@ class WaitlistEntryResponse(BaseModel):
     id: int
     email: str
     status: str
+    interest: str
     invite_code_id: int | None
     notes: str | None
     created_at: str
@@ -282,10 +293,36 @@ class PaginatedWaitlistResponse(BaseModel):
     per_page: int
 
 
+def _bounded_waitlist_email(value: object) -> object:
+    # Refuse oversized input before the email parser spends time on it.
+    if isinstance(value, str) and len(value) > 320:
+        raise ValueError("too long")
+    return value
+
+
+class WaitlistLookupRequest(BaseModel):
+    """Request body for private exact-email waitlist lookup."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    email: Annotated[
+        EmailStr,
+        BeforeValidator(_bounded_waitlist_email),
+        AfterValidator(str.lower),
+        Field(max_length=254),
+    ]
+
+
+class WaitlistLookupResponse(BaseModel):
+    """Exact-match results for an admin waitlist lookup."""
+
+    entries: list[WaitlistEntryResponse]
+
+
 class InviteWaitlistRequest(BaseModel):
     """Request body for inviting selected waitlist entries."""
 
-    entry_ids: list[int] = Field(..., min_length=1)
+    entry_ids: list[int] = Field(..., min_length=1, max_length=50)
     expires_in_days: int = Field(default=7, ge=1, le=90)
 
 
@@ -305,6 +342,43 @@ class InviteWaitlistResponse(BaseModel):
     total_invited: int
     total_emails_sent: int
     total_skipped: int
+
+
+class GrowthEventCount(BaseModel):
+    """One anonymous tally: how often *event* happened on *day* via *channel*."""
+
+    day: date
+    channel: str
+    event: str
+    count: int
+
+
+class GrowthInterestCounts(BaseModel):
+    beta: int = 0
+    blueprint: int = 0
+    pro: int = 0
+    founding: int = 0
+
+
+class GrowthWaitlist(BaseModel):
+    """Waitlist rows created in the period, plus all-time pending backlog."""
+
+    total: int
+    pending: int
+    pending_backlog: int
+    invited: int
+    registered: int
+    by_interest: GrowthInterestCounts
+
+
+class GrowthSummaryResponse(BaseModel):
+    days: int
+    start_day: date
+    end_day: date
+    events: list[GrowthEventCount]
+    waitlist: GrowthWaitlist
+    registrations: int
+    saved_paths: int
 
 
 class UsageSurfaceRow(BaseModel):
@@ -386,6 +460,20 @@ class UsageTopUserRow(BaseModel):
     pct_of_allowance: float
 
 
+class RecentCosts(BaseModel):
+    """Usage per account with a metered call over 28 whole UTC days."""
+
+    start_day: date
+    end_day: date
+    days_with_records: int
+    active_accounts: int
+    records: int
+    estimated_records: int
+    unattributed_micros: int
+    median_micros: int | None
+    p95_micros: int | None
+
+
 class AdminUsageResponse(BaseModel):
     """Spend and gate state, for the human who decides what to do about it."""
 
@@ -395,6 +483,7 @@ class AdminUsageResponse(BaseModel):
     by_surface: UsageSurfaceBreakdown
     by_model: UsageModelBreakdown
     top_users: list[UsageTopUserRow]
+    recent_costs: RecentCosts
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────────
@@ -422,6 +511,7 @@ def _waitlist_entry_response(entry: WaitlistEntry) -> WaitlistEntryResponse:
         id=entry.id,
         email=entry.email,
         status=entry.status,
+        interest=entry.interest,
         invite_code_id=entry.invite_code_id,
         notes=entry.notes,
         created_at=str(entry.created_at),
@@ -655,78 +745,90 @@ async def invite_users_by_email(
     db: AsyncSession = Depends(get_db),
     admin: User = Depends(get_current_admin),
 ) -> InviteUsersResponse:
-    """Invite one or more users by email.
-
-    For each email address:
-    1. Creates a single-use invite code (expires after ``expires_in_days``).
-    2. Sends an invitation email with a registration link (fire-and-forget).
-
-    The invite code is always created and returned, even if the email service
-    is unavailable — the admin can share the code manually in that case.
-    """
+    """Reserve and commit individual codes, then report provider acceptance."""
     expires_at = datetime.now(UTC) + timedelta(days=body.expires_in_days)
     results: list[InviteUserResult] = []
-    emails_sent = 0
-
-    for email in body.emails:
-        code_value = secrets.token_urlsafe(16)
-        invite_note = f"Invited: {email}"
-        if body.note:
-            invite_note = f"Invited: {email} — {body.note}"
-
+    invite_ids: list[int] = []
+    for email in dict.fromkeys(body.emails):
+        code = secrets.token_urlsafe(16)
         invite = InviteCode(
-            code=code_value,
+            code=code,
             created_by=admin.id,
             max_uses=1,
             expires_at=expires_at,
-            note=invite_note,
+            note=body.note or "Individual invitation",
         )
         db.add(invite)
         await db.flush()
-
-        # Send inline so the admin gets immediate feedback on delivery status.
-        sent = await send_invitation_email(
-            email, code_value, invited_by=admin.email, expires_at=expires_at
-        )
-        if sent:
-            emails_sent += 1
-
-        results.append(InviteUserResult(email=email, invite_code=code_value, email_sent=sent))
+        invite_ids.append(invite.id)
+        results.append(InviteUserResult(email=email, invite_code=code, email_sent=False))
 
     await _audit(
         db,
         admin_id=admin.id,
         action="invite_users_by_email",
         target_type="invite_code",
-        target_id=None,
-        detail={
-            "emails": [str(e) for e in body.emails],
-            "count": len(body.emails),
-            "emails_sent": emails_sent,
-        },
+        detail={"invite_ids": invite_ids, "count": len(results)},
     )
     await db.commit()
 
+    for row in results:
+        row.email_sent = await send_invitation_email(
+            row.email, row.invite_code, expires_at=expires_at
+        )
     return InviteUsersResponse(
         results=results,
         total_invited=len(results),
-        total_emails_sent=emails_sent,
+        total_emails_sent=sum(row.email_sent for row in results),
     )
 
 
 # ─── Invite Code Endpoints ────────────────────────────────────────────────
 
+_MAX_INVITE_CODE_ID = 2_147_483_647
 
-@router.get("/invite-codes", response_model=PaginatedInviteCodesResponse)
+
+def _parse_positive_code_id(value: str) -> int:
+    """Parse a strict canonical positive 32-bit integer without echoing input."""
+    if not value or not value.isascii() or not value.isdigit() or value.startswith("0"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="code_id must be a positive integer.",
+        )
+    parsed = int(value)
+    if parsed < 1 or parsed > _MAX_INVITE_CODE_ID:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="code_id must be a positive integer.",
+        )
+    return parsed
+
+
+def _parse_invite_expires_at(value: str | None) -> datetime | None:
+    """Parse an optional ISO 8601 timestamp without echoing rejected input."""
+    try:
+        return _parse_expires_at(value)
+    except HTTPException as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail="Invalid expires_at format. Expected ISO 8601.",
+        ) from None
+
+
 async def list_invite_codes(
     page: int = Query(default=1, ge=1),
     per_page: int = Query(default=20, ge=1, le=200),
     active_only: bool = Query(default=False),
+    code_id: str | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
     _admin: User = Depends(get_current_admin),
 ) -> PaginatedInviteCodesResponse:
-    """Return a paginated list of invite codes."""
+    """Return a paginated list of invite codes with optional exact ID and active filters."""
     query = select(InviteCode)
+
+    if code_id is not None:
+        parsed_code_id = _parse_positive_code_id(code_id)
+        query = query.where(InviteCode.id == parsed_code_id)
 
     if active_only:
         query = query.where(InviteCode.is_active.is_(True))  # type: ignore[union-attr]
@@ -735,7 +837,7 @@ async def list_invite_codes(
     total_result = await db.execute(count_query)
     total = total_result.scalar_one()
 
-    query = query.order_by(desc(InviteCode.created_at))
+    query = query.order_by(desc(InviteCode.created_at), desc(InviteCode.id))
     offset = (page - 1) * per_page
     query = query.offset(offset).limit(per_page)
 
@@ -750,9 +852,15 @@ async def list_invite_codes(
     )
 
 
-@router.post(
-    "/invite-codes", response_model=InviteCodeResponse, status_code=status.HTTP_201_CREATED
+router.add_api_route(
+    "/invite-codes",
+    list_invite_codes,
+    methods=["GET"],
+    response_model=PaginatedInviteCodesResponse,
+    route_class_override=ScrubbedRoute,
 )
+
+
 async def create_invite_code(
     body: CreateInviteCodeRequest,
     db: AsyncSession = Depends(get_db),
@@ -762,8 +870,25 @@ async def create_invite_code(
 
     If ``code`` is not provided, a secure random code is generated automatically.
     """
-    code_value = body.code if body.code is not None else secrets.token_urlsafe(16)
-    expires_at = _parse_expires_at(body.expires_at)
+    from sqlalchemy.exc import IntegrityError
+
+    if body.code is not None:
+        stripped = body.code.strip()
+        if not stripped:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Invite code must not be blank.",
+            )
+        if len(stripped) > 64:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Invite code must be at most 64 characters.",
+            )
+        code_value = stripped
+    else:
+        code_value = secrets.token_urlsafe(16)
+
+    expires_at = _parse_invite_expires_at(body.expires_at)
 
     invite = InviteCode(
         code=code_value,
@@ -773,7 +898,14 @@ async def create_invite_code(
         note=body.note,
     )
     db.add(invite)
-    await db.flush()
+    try:
+        await db.flush()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An invite code with that value already exists.",
+        ) from None
 
     await _audit(
         db,
@@ -781,7 +913,7 @@ async def create_invite_code(
         action="create_invite_code",
         target_type="invite_code",
         target_id=str(invite.id),
-        detail={"code": code_value, "max_uses": body.max_uses},
+        detail={"max_uses": body.max_uses},
     )
     await db.commit()
     await db.refresh(invite)
@@ -789,18 +921,23 @@ async def create_invite_code(
     return _invite_code_response(invite)
 
 
-@router.post(
-    "/invite-codes/bulk",
-    response_model=list[InviteCodeResponse],
+router.add_api_route(
+    "/invite-codes",
+    create_invite_code,
+    methods=["POST"],
+    response_model=InviteCodeResponse,
     status_code=status.HTTP_201_CREATED,
+    route_class_override=ScrubbedRoute,
 )
+
+
 async def bulk_create_invite_codes(
     body: BulkCreateInviteCodesRequest,
     db: AsyncSession = Depends(get_db),
     admin: User = Depends(get_current_admin),
 ) -> list[InviteCodeResponse]:
     """Bulk-create N invite codes with auto-generated values."""
-    expires_at = _parse_expires_at(body.expires_at)
+    expires_at = _parse_invite_expires_at(body.expires_at)
     created: list[InviteCode] = []
 
     for _ in range(body.count):
@@ -832,16 +969,71 @@ async def bulk_create_invite_codes(
     return [_invite_code_response(c) for c in created]
 
 
-@router.patch("/invite-codes/{code_id}", response_model=InviteCodeResponse)
+router.add_api_route(
+    "/invite-codes/bulk",
+    bulk_create_invite_codes,
+    methods=["POST"],
+    response_model=list[InviteCodeResponse],
+    status_code=status.HTTP_201_CREATED,
+    route_class_override=ScrubbedRoute,
+)
+
+
 async def update_invite_code(
-    code_id: int,
+    code_id: str,
     body: UpdateInviteCodeRequest,
     db: AsyncSession = Depends(get_db),
     admin: User = Depends(get_current_admin),
 ) -> InviteCodeResponse:
-    """Update an invite code's properties."""
-    result = await db.execute(select(InviteCode).where(InviteCode.id == code_id))
-    invite = result.scalar_one_or_none()
+    """Update an invite code's properties without clobbering concurrent usage counts."""
+    parsed_code_id = _parse_positive_code_id(code_id)
+
+    existing_row = (
+        await db.execute(
+            select(InviteCode.id, InviteCode.is_active, InviteCode.max_uses).where(
+                InviteCode.id == parsed_code_id
+            )
+        )
+    ).one_or_none()
+
+    if existing_row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Invite code not found",
+        )
+
+    changes: dict[str, object] = {}
+    values: dict[str, object] = {}
+
+    if body.is_active is not None:
+        changes["is_active"] = {"previous": existing_row.is_active, "new": body.is_active}
+        values["is_active"] = body.is_active
+
+    if body.max_uses is not None:
+        changes["max_uses"] = {"previous": existing_row.max_uses, "new": body.max_uses}
+        values["max_uses"] = body.max_uses
+
+    if body.expires_at is not None:
+        expires_dt = _parse_invite_expires_at(body.expires_at)
+        changes["expires_at"] = {"new": expires_dt.isoformat() if expires_dt is not None else None}
+        values["expires_at"] = expires_dt
+
+    if body.note is not None:
+        changes["note_updated"] = True
+        values["note"] = body.note
+
+    if values:
+        updated_result = await db.execute(
+            update(InviteCode)
+            .where(InviteCode.id == parsed_code_id)
+            .values(**values)
+            .returning(InviteCode)
+        )
+        invite = updated_result.scalar_one_or_none()
+    else:
+        invite = (
+            await db.execute(select(InviteCode).where(InviteCode.id == parsed_code_id))
+        ).scalar_one_or_none()
 
     if invite is None:
         raise HTTPException(
@@ -849,59 +1041,60 @@ async def update_invite_code(
             detail="Invite code not found",
         )
 
-    changes: dict = {}
-
-    if body.is_active is not None:
-        changes["is_active"] = {"previous": invite.is_active, "new": body.is_active}
-        invite.is_active = body.is_active
-
-    if body.max_uses is not None:
-        changes["max_uses"] = {"previous": invite.max_uses, "new": body.max_uses}
-        invite.max_uses = body.max_uses
-
-    if body.expires_at is not None:
-        expires_dt = _parse_expires_at(body.expires_at)
-        changes["expires_at"] = {"new": body.expires_at}
-        invite.expires_at = expires_dt
-
-    if body.note is not None:
-        changes["note"] = {"previous": invite.note, "new": body.note}
-        invite.note = body.note
-
+    payload = _invite_code_response(invite)
     await _audit(
         db,
         admin_id=admin.id,
         action="update_invite_code",
         target_type="invite_code",
-        target_id=str(code_id),
+        target_id=str(parsed_code_id),
         detail=changes,
     )
     await db.commit()
-    await db.refresh(invite)
 
-    return _invite_code_response(invite)
+    return payload
 
 
-@router.delete("/invite-codes/{code_id}", status_code=status.HTTP_204_NO_CONTENT)
+router.add_api_route(
+    "/invite-codes/{code_id}",
+    update_invite_code,
+    methods=["PATCH"],
+    response_model=InviteCodeResponse,
+    route_class_override=ScrubbedRoute,
+)
+
+
 async def delete_invite_code(
-    code_id: int,
+    code_id: str,
     db: AsyncSession = Depends(get_db),
     admin: User = Depends(get_current_admin),
 ) -> None:
-    """Hard-delete an invite code.
+    """Hard-delete an invite code atomically only when it has never been used.
 
-    Only codes that have never been used (``uses_count == 0``) may be deleted.
+    Uses a conditional ``DELETE ... WHERE uses_count = 0`` so a concurrent
+    registration cannot be raced into deleting a redeemed code, and concurrent
+    delete requests write at most one audit record.
     """
-    result = await db.execute(select(InviteCode).where(InviteCode.id == code_id))
-    invite = result.scalar_one_or_none()
+    from sqlalchemy import delete as sa_delete
 
-    if invite is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Invite code not found",
-        )
+    parsed_code_id = _parse_positive_code_id(code_id)
 
-    if invite.uses_count > 0:
+    deleted_result = await db.execute(
+        sa_delete(InviteCode)
+        .where(InviteCode.id == parsed_code_id, InviteCode.uses_count == 0)
+        .returning(InviteCode.id)
+    )
+    deleted_id = deleted_result.scalar_one_or_none()
+
+    if deleted_id is None:
+        existing_id = (
+            await db.execute(select(InviteCode.id).where(InviteCode.id == parsed_code_id))
+        ).scalar_one_or_none()
+        if existing_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Invite code not found",
+            )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot delete an invite code that has been used.",
@@ -912,11 +1105,18 @@ async def delete_invite_code(
         admin_id=admin.id,
         action="delete_invite_code",
         target_type="invite_code",
-        target_id=str(code_id),
-        detail={"code": invite.code},
+        target_id=str(parsed_code_id),
     )
-    await db.delete(invite)
     await db.commit()
+
+
+router.add_api_route(
+    "/invite-codes/{code_id}",
+    delete_invite_code,
+    methods=["DELETE"],
+    status_code=status.HTTP_204_NO_CONTENT,
+    route_class_override=ScrubbedRoute,
+)
 
 
 # ─── Analytics Endpoints ──────────────────────────────────────────────────
@@ -1192,6 +1392,62 @@ async def _top_users(db: AsyncSession, month_key: str, top: int) -> list[UsageTo
     return rows
 
 
+async def _recent_costs(db: AsyncSession, today: date) -> RecentCosts:
+    """Nearest-rank percentiles across account totals, before any top-N cut.
+
+    Keep the sort and aggregation in the database. Costs without an owner
+    remain visible but can't be combined into one fictitious account.
+    """
+    start = today - timedelta(days=28)
+    window = (
+        UsageRecord.period_key >= start.isoformat(),
+        UsageRecord.period_key < today.isoformat(),
+    )
+    cost = func.sum(UsageRecord.cost_micros)
+    ranked = (
+        select(
+            cost.label("micros"),
+            func.row_number().over(order_by=cost).label("position"),
+            func.count().over().label("n"),
+        )
+        .where(*window, UsageRecord.user_id.is_not(None))
+        .group_by(UsageRecord.user_id)
+        .subquery()
+    )
+    # The first account at or beyond p% of n. No floating point boundary.
+    columns = ranked.c
+    accounts, median, p95 = (
+        await db.execute(
+            select(
+                func.count(),
+                func.min(case((columns.position * 2 >= columns.n, columns.micros))),
+                func.min(case((columns.position * 100 >= columns.n * 95, columns.micros))),
+            )
+        )
+    ).one()
+    days, records, estimates, unassigned = (
+        await db.execute(
+            select(
+                func.count(UsageRecord.period_key.distinct()),
+                func.count(),
+                func.sum(case((UsageRecord.estimated.is_(True), 1), else_=0)),
+                func.sum(case((UsageRecord.user_id.is_(None), UsageRecord.cost_micros), else_=0)),
+            ).where(*window)
+        )
+    ).one()
+    return RecentCosts(
+        start_day=start,
+        end_day=today - timedelta(days=1),
+        days_with_records=days,
+        active_accounts=accounts,
+        records=records,
+        estimated_records=estimates or 0,
+        unattributed_micros=unassigned or 0,
+        median_micros=median,
+        p95_micros=p95,
+    )
+
+
 @router.get("/usage", response_model=AdminUsageResponse)
 async def admin_usage(
     top: int = Query(default=20, ge=1, le=100),
@@ -1256,6 +1512,7 @@ async def admin_usage(
             month=await _by_model(db, UsageRecord.month_key, month_key),
         ),
         top_users=await _top_users(db, month_key, top),
+        recent_costs=await _recent_costs(db, date.fromisoformat(period_key)),
     )
 
 
@@ -1280,7 +1537,11 @@ async def list_waitlist(
     total_result = await db.execute(count_query)
     total = total_result.scalar_one()
 
-    query = query.order_by(desc(WaitlistEntry.created_at))
+    # Pending requests are worked oldest first (FIFO) with a deterministic tie-breaker.
+    if status_filter == "pending":
+        query = query.order_by(asc(WaitlistEntry.created_at), asc(WaitlistEntry.id))
+    else:
+        query = query.order_by(desc(WaitlistEntry.created_at), desc(WaitlistEntry.id))
     offset = (page - 1) * per_page
     query = query.offset(offset).limit(per_page)
 
@@ -1295,6 +1556,30 @@ async def list_waitlist(
     )
 
 
+async def lookup_waitlist_entry(
+    body: WaitlistLookupRequest,
+    db: AsyncSession = Depends(get_db),
+    _admin: User = Depends(get_current_admin),
+) -> WaitlistLookupResponse:
+    """Find waitlist entries by exact case-insensitive email without URL/log exposure."""
+    result = await db.execute(
+        select(WaitlistEntry)
+        .where(func.lower(WaitlistEntry.email) == body.email)
+        .order_by(asc(WaitlistEntry.created_at), asc(WaitlistEntry.id))
+    )
+    entries = result.scalars().all()
+    return WaitlistLookupResponse(entries=[_waitlist_entry_response(e) for e in entries])
+
+
+router.add_api_route(
+    "/waitlist/lookup",
+    lookup_waitlist_entry,
+    methods=["POST"],
+    response_model=WaitlistLookupResponse,
+    route_class_override=ScrubbedRoute,
+)
+
+
 @router.post(
     "/waitlist/invite", response_model=InviteWaitlistResponse, status_code=status.HTTP_201_CREATED
 )
@@ -1303,77 +1588,64 @@ async def invite_waitlist_entries(
     db: AsyncSession = Depends(get_db),
     admin: User = Depends(get_current_admin),
 ) -> InviteWaitlistResponse:
-    """Invite selected waitlist entries by their IDs.
-
-    For each pending entry:
-    1. Creates a single-use invite code (expires after ``expires_in_days``).
-    2. Sends an invitation email (fire-and-forget with status feedback).
-    3. Updates the waitlist entry status to ``invited``.
-
-    Non-pending entries are skipped.
-    """
+    """Reserve each pending entry once. Commit usable codes before sending mail."""
     expires_at = datetime.now(UTC) + timedelta(days=body.expires_in_days)
-
-    result = await db.execute(select(WaitlistEntry).where(WaitlistEntry.id.in_(body.entry_ids)))
-    entries = result.scalars().all()
-
+    # A conditional write closes the gap between reading the list and sending.
+    # Another administrator or an HTTP retry can only claim still-pending rows.
+    pending_ids = set(body.entry_ids)
+    claimed = (
+        (
+            await db.execute(
+                update(WaitlistEntry)
+                .where(WaitlistEntry.id.in_(pending_ids), WaitlistEntry.status == "pending")
+                .values(status="invited")
+                .returning(WaitlistEntry)
+            )
+        )
+        .scalars()
+        .all()
+    )
     results: list[WaitlistInviteResult] = []
-    emails_sent = 0
-    skipped = 0
-
-    for entry in entries:
-        if entry.status != "pending":
-            skipped += 1
-            continue
-
-        code_value = secrets.token_urlsafe(16)
+    for entry in claimed:
+        code = secrets.token_urlsafe(16)
         invite = InviteCode(
-            code=code_value,
+            code=code,
             created_by=admin.id,
             max_uses=1,
             expires_at=expires_at,
-            note=f"Waitlist invite: {entry.email}",
+            note="Waitlist invitation",
         )
         db.add(invite)
         await db.flush()
-
         entry.invite_code_id = invite.id
-        entry.status = "invited"
-
-        sent = await send_invitation_email(
-            entry.email, code_value, invited_by=admin.email, expires_at=expires_at
-        )
-        if sent:
-            emails_sent += 1
-
         results.append(
             WaitlistInviteResult(
-                entry_id=entry.id,
-                email=entry.email,
-                invite_code=code_value,
-                email_sent=sent,
+                entry_id=entry.id, email=entry.email, invite_code=code, email_sent=False
             )
         )
 
+    skipped = len(pending_ids) - len(results)
     await _audit(
         db,
         admin_id=admin.id,
         action="invite_waitlist_entries",
         target_type="waitlist_entry",
-        target_id=None,
         detail={
-            "entry_ids": body.entry_ids,
+            "entry_ids": [row.entry_id for row in results],
             "invited": len(results),
             "skipped": skipped,
-            "emails_sent": emails_sent,
         },
     )
     await db.commit()
 
+    for row in results:
+        row.email_sent = await send_invitation_email(
+            row.email, row.invite_code, expires_at=expires_at
+        )
     return InviteWaitlistResponse(
         results=results,
         total_invited=len(results),
-        total_emails_sent=emails_sent,
+        total_emails_sent=sum(row.email_sent for row in results),
         total_skipped=skipped,
     )
 
@@ -1397,13 +1669,104 @@ async def delete_waitlist_entry(
             detail="Waitlist entry not found",
         )
 
+    audit_detail: dict[str, str | int] = {"status": entry.status}
+    if entry.invite_code_id is not None:
+        audit_detail["invite_code_id"] = entry.invite_code_id
     await _audit(
         db,
         admin_id=admin.id,
         action="delete_waitlist_entry",
         target_type="waitlist_entry",
         target_id=str(entry_id),
-        detail={"email": entry.email, "status": entry.status},
+        detail=audit_detail,
     )
     await db.delete(entry)
     await db.commit()
+
+
+# ─── Growth ───────────────────────────────────────────────────────────────
+
+_GROWTH_WINDOWS = (7, 30, 90)
+
+
+@router.get("/growth", response_model=GrowthSummaryResponse)
+async def growth_summary(
+    response: Response,
+    days: int = Query(default=30, description="7, 30 or 90"),
+    db: AsyncSession = Depends(get_db),
+    _admin: User = Depends(get_current_admin),
+) -> GrowthSummaryResponse:
+    """Funnel tallies plus server-side counts for the last *days* UTC days, today included.
+
+    ``events`` are the anonymous beacon tallies. Everything else is counted
+    from rows, so traffic cannot move it: waitlist rows created in the
+    period (by current status and original interest), accounts created in
+    the period, and how many of those accounts have a saved purpose path.
+    Counts only: no address, no name, and the encrypted path is never read.
+    """
+    response.headers["Cache-Control"] = "no-store"
+    if days not in _GROWTH_WINDOWS:
+        raise HTTPException(status_code=422, detail="days must be 7, 30 or 90")
+
+    end_day = datetime.now(UTC).date()
+    start_day = end_day - timedelta(days=days - 1)
+    since = datetime.combine(start_day, time.min, tzinfo=UTC)
+    until = datetime.combine(end_day + timedelta(days=1), time.min, tzinfo=UTC)
+
+    events = await db.execute(
+        select(
+            GrowthDailyCount.day,
+            GrowthDailyCount.channel,
+            GrowthDailyCount.event,
+            GrowthDailyCount.count,
+        )
+        .where(GrowthDailyCount.day >= start_day, GrowthDailyCount.day <= end_day)
+        .order_by(GrowthDailyCount.day, GrowthDailyCount.channel, GrowthDailyCount.event)
+    )
+
+    rows = await db.execute(
+        select(WaitlistEntry.status, WaitlistEntry.interest, func.count())
+        .where(WaitlistEntry.created_at >= since, WaitlistEntry.created_at < until)
+        .group_by(WaitlistEntry.status, WaitlistEntry.interest)
+    )
+    pending_backlog = (
+        await db.execute(
+            select(func.count()).select_from(WaitlistEntry).where(WaitlistEntry.status == "pending")
+        )
+    ).scalar_one()
+    by_status: Counter[str] = Counter()
+    by_interest: Counter[str] = Counter()
+    for entry_status, interest, count in rows.all():
+        by_status[entry_status] += count
+        by_interest[interest] += count
+    waitlist = GrowthWaitlist(
+        total=by_status.total(),
+        pending=by_status["pending"],
+        pending_backlog=pending_backlog,
+        invited=by_status["invited"],
+        registered=by_status["registered"],
+        by_interest=GrowthInterestCounts(
+            **{name: by_interest[name] for name in GrowthInterestCounts.model_fields}
+        ),
+    )
+
+    new_users = select(func.count()).select_from(User)
+    new_users = new_users.where(User.created_at >= since, User.created_at < until)
+    registrations = (await db.execute(new_users)).scalar_one()
+    # A JOIN on the key alone: the path column is never selected, let alone decrypted.
+    saved_paths = (
+        await db.execute(new_users.join(PurposePath, PurposePath.user_id == User.id))
+    ).scalar_one()
+
+    return GrowthSummaryResponse(
+        days=days,
+        start_day=start_day,
+        end_day=end_day,
+        events=[
+            GrowthEventCount(day=day, channel=channel, event=event, count=count)
+            for day, channel, event, count in events.all()
+        ],
+        waitlist=waitlist,
+        registrations=registrations,
+        saved_paths=saved_paths,
+    )

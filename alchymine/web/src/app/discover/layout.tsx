@@ -5,8 +5,8 @@ import Link from "next/link";
 import StepIndicator from "@/components/shared/StepIndicator";
 
 const STEPS = [
-  { label: "Intake", path: "/discover/intake" },
-  { label: "Assessment", path: "/discover/assessment" },
+  { label: "Optional profile", path: "/discover/intake" },
+  { label: "Free summary", path: "/discover/assessment" },
   { label: "Generating", path: "/discover/generating" },
   { label: "Report", path: "/discover/report" },
 ];
@@ -18,34 +18,36 @@ function getCurrentStep(pathname: string): number {
   return 0;
 }
 
-export default function DiscoverLayout({
-  children,
-}: {
-  children: React.ReactNode;
-}) {
+export default function DiscoverLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const currentStep = getCurrentStep(pathname);
 
+  if (pathname === "/discover") return <>{children}</>;
+
   return (
     <div className="min-h-screen flex flex-col grain-overlay bg-atmosphere">
-      {/* Top nav bar */}
-      <header className="border-b border-white/[0.04] bg-bg/70 backdrop-blur-2xl sticky top-0 z-50">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 py-4 flex items-center justify-between">
-          <Link
-            href="/"
-            className="font-display text-xl font-light tracking-wide text-gradient-gold"
-          >
-            Alchymine
-          </Link>
-          <div className="hidden sm:block">
-            <StepIndicator steps={STEPS} currentStep={currentStep} />
+      {currentStep < 2 ? (
+        <header className="border-b border-white/10">
+          <div className="max-w-5xl mx-auto px-4 sm:px-6 py-1 flex items-center justify-between">
+            <Link
+              href="/"
+              className="inline-flex items-center min-h-11 font-display text-xl font-light tracking-wide text-gradient-gold"
+            >
+              Alchymine
+            </Link>
+            <Link
+              href="/dashboard"
+              className="inline-flex min-h-11 items-center text-sm text-text/80 underline underline-offset-4"
+            >
+              Dashboard
+            </Link>
           </div>
+        </header>
+      ) : (
+        <div className="py-4">
+          <StepIndicator steps={STEPS.slice(2)} currentStep={currentStep - 2} />
         </div>
-        {/* Mobile step indicator */}
-        <div className="sm:hidden px-4 pb-3">
-          <StepIndicator steps={STEPS} currentStep={currentStep} />
-        </div>
-      </header>
+      )}
 
       {/* Page content */}
       <main id="main-content" className="flex-1 flex flex-col">

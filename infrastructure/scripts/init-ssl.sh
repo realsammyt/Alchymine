@@ -17,12 +17,17 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="${SCRIPT_DIR}/../.."
-INFRA_DIR="${SCRIPT_DIR}/.."
 
 # ── Load configuration ──────────────────────────────────────────────────────
-if [ -f "${PROJECT_ROOT}/.env.production" ]; then
-    # shellcheck source=/dev/null
-    source "${PROJECT_ROOT}/.env.production"
+# Never execute a settings file as shell code. Only the two bare values
+# in .env.production.example are needed by the certificate client.
+if [[ -f "${PROJECT_ROOT}/.env.production" ]]; then
+    while IFS='=' read -r key value || [[ -n "$key" ]]; do
+        case "$key" in
+            DOMAIN) DOMAIN=${value%$'\r'} ;;
+            SSL_EMAIL) SSL_EMAIL=${value%$'\r'} ;;
+        esac
+    done < "${PROJECT_ROOT}/.env.production"
 fi
 
 DOMAIN="${DOMAIN:-alchymine.com}"
@@ -77,7 +82,7 @@ docker run -d \
     -p 80:80 \
     -v alchymine-certbot-webroot:/var/www/certbot \
     -v "${TEMP_CONF}:/etc/nginx/nginx.conf:ro" \
-    nginx:1.25-alpine \
+    nginx:1.30.9-alpine \
 || { echo "ERROR: Failed to start nginx. Is port 80 in use?"; rm -f "${TEMP_CONF}"; exit 1; }
 
 echo "   nginx started on port 80."
@@ -86,6 +91,12 @@ echo "   nginx started on port 80."
 echo "[3/4] Requesting certificate from Let's Encrypt..."
 echo "   (This may take 30-60 seconds...)"
 
+cleanup_init() {
+    docker rm -f alchymine-nginx-init >/dev/null 2>&1 || true
+    rm -f "${TEMP_CONF}"
+}
+trap cleanup_init EXIT
+CERTBOT_EXIT=0
 docker run --rm \
     -v alchymine-certbot-certs:/etc/letsencrypt \
     -v alchymine-certbot-webroot:/var/www/certbot \
@@ -99,15 +110,12 @@ docker run --rm \
     --agree-tos \
     --no-eff-email \
     --force-renewal \
-    ${STAGING_FLAG}
-
-CERTBOT_EXIT=$?
+    ${STAGING_FLAG} || CERTBOT_EXIT=$?
 
 # ── Step 4: Cleanup temporary nginx ─────────────────────────────────────────
 echo "[4/4] Cleaning up..."
-docker stop alchymine-nginx-init 2>/dev/null || true
-docker rm alchymine-nginx-init 2>/dev/null || true
-rm -f "${TEMP_CONF}"
+cleanup_init
+trap - EXIT
 
 # ── Result ───────────────────────────────────────────────────────────────────
 echo ""
@@ -117,9 +125,8 @@ if [ ${CERTBOT_EXIT} -eq 0 ]; then
     echo "Certificate files are stored in Docker volume 'alchymine-certbot-certs'."
     echo ""
     echo "Next steps:"
-    echo "  1. Start the full production stack:"
-    echo "     cd ${INFRA_DIR}"
-    echo "     docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d"
+    echo "  1. For a fresh installation, continue with the installer's migration step."
+    echo "     For an existing installation follow docs/operations/purpose-release.md."
     echo ""
     echo "  2. Verify HTTPS is working:"
     echo "     curl -I https://${DOMAIN}"

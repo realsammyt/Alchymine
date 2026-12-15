@@ -16,24 +16,63 @@ Two properties matter enough to pin with tests:
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
+import jwt
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException, Request
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from alchymine.api.auth import Account, create_access_token, get_current_account
+from alchymine.api.auth import (
+    JWT_ALGORITHM,
+    JWT_SECRET_KEY,
+    Account,
+    create_access_token,
+    create_refresh_token,
+    get_current_account,
+    get_current_admin,
+    get_current_user,
+)
 from alchymine.db.base import Base
 from alchymine.db.models import User
 
 # ─── Helpers ──────────────────────────────────────────────────────────────
 
 
-def _request() -> Request:
-    """A bare ASGI request with no cookies, since these tests pass the token."""
-    return Request({"type": "http", "method": "GET", "path": "/", "headers": []})
+def _request(cookie_token: str | None = None) -> Request:
+    """Build an ASGI request, optionally carrying an ``access_token`` cookie."""
+    headers: list[tuple[bytes, bytes]] = []
+    if cookie_token is not None:
+        headers.append((b"cookie", f"access_token={cookie_token}".encode()))
+    return Request({"type": "http", "method": "GET", "path": "/", "headers": headers})
+
+
+@contextmanager
+def _count_queries(db: AsyncSession) -> Iterator[list[str]]:
+    """Record SQL statements executed through *db*'s underlying engine."""
+    executed: list[str] = []
+    bind = db.get_bind()
+    sync_engine = getattr(bind, "sync_engine", bind)
+
+    def _before_cursor_execute(
+        _conn: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        executed.append(statement)
+
+    event.listen(sync_engine, "before_cursor_execute", _before_cursor_execute)
+    try:
+        yield executed
+    finally:
+        event.remove(sync_engine, "before_cursor_execute", _before_cursor_execute)
 
 
 @pytest_asyncio.fixture
@@ -148,6 +187,215 @@ class TestGetCurrentAccount:
 
         account = await get_current_account(_request(), token, db)
         assert account.is_admin is True
+
+    async def test_cookie_token_returns_account(self, db):
+        await _add_user(db, id="u-ck", email="ck@test.com", plan="beta")
+        token = create_access_token({"sub": "u-ck"})
+
+        account = await get_current_account(_request(cookie_token=token), None, db)
+        assert account.user_id == "u-ck"
+        assert account.plan == "beta"
+
+    async def test_single_db_read_per_request(self, db):
+        """Shared credential decoder avoids a second DB query."""
+        await _add_user(db, id="u-one", email="one@test.com", plan="beta")
+        token = create_access_token({"sub": "u-one"})
+
+        with _count_queries(db) as queries:
+            account = await get_current_account(_request(), token, db)
+
+        assert account.user_id == "u-one"
+        assert len(queries) == 1
+
+    async def test_invalid_token_performs_no_db_read(self, db):
+        with _count_queries(db) as queries:
+            with pytest.raises(HTTPException) as exc:
+                await get_current_account(_request(), "not-a-jwt", db)
+        assert exc.value.status_code == 401
+        assert queries == []
+
+
+class TestGetCurrentUser:
+    """Issue #319 choice (a): get_current_user verifies active account in DB."""
+
+    async def test_no_token_is_401_without_db_read(self, db):
+        with _count_queries(db) as queries:
+            with pytest.raises(HTTPException) as exc:
+                await get_current_user(_request(), None, db)
+        assert exc.value.status_code == 401
+        assert queries == []
+
+    async def test_malformed_token_is_401_without_db_read(self, db):
+        with _count_queries(db) as queries:
+            with pytest.raises(HTTPException) as exc:
+                await get_current_user(_request(), "not-a-jwt", db)
+        assert exc.value.status_code == 401
+        assert queries == []
+
+    async def test_expired_token_is_401_without_db_read(self, db):
+        await _add_user(db, id="u-uexp", email="uexp@test.com")
+        token = create_access_token({"sub": "u-uexp"}, expires_delta=timedelta(minutes=-5))
+
+        with _count_queries(db) as queries:
+            with pytest.raises(HTTPException) as exc:
+                await get_current_user(_request(), token, db)
+        assert exc.value.status_code == 401
+        assert queries == []
+
+    async def test_refresh_token_is_rejected_without_db_read(self, db):
+        await _add_user(db, id="u-uref", email="uref@test.com")
+        token = create_refresh_token({"sub": "u-uref"})
+
+        with _count_queries(db) as queries:
+            with pytest.raises(HTTPException) as exc:
+                await get_current_user(_request(), token, db)
+        assert exc.value.status_code == 401
+        assert "token type" in exc.value.detail.lower()
+        assert queries == []
+
+    @pytest.mark.parametrize("sub", [None, "", "   ", 123])
+    async def test_missing_or_invalid_sub_is_401_without_db_read(self, db, sub):
+        claims: dict[str, object] = {
+            "type": "access",
+            "exp": datetime.now(UTC) + timedelta(minutes=15),
+        }
+        if sub is not None:
+            claims["sub"] = sub
+        token = jwt.encode(claims, JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
+
+        with _count_queries(db) as queries:
+            with pytest.raises(HTTPException) as exc:
+                await get_current_user(_request(), token, db)
+        assert exc.value.status_code == 401
+        assert queries == []
+
+    async def test_missing_user_row_is_401(self, db):
+        token = create_access_token({"sub": "ghost-user"})
+
+        with pytest.raises(HTTPException) as exc:
+            await get_current_user(_request(), token, db)
+        assert exc.value.status_code == 401
+        assert exc.value.headers == {"WWW-Authenticate": "Bearer"}
+
+    async def test_deleted_account_token_becomes_401(self, db):
+        user = await _add_user(db, id="u-del", email="del@test.com")
+        token = create_access_token({"sub": "u-del", "email": "del@test.com"})
+
+        payload = await get_current_user(_request(), token, db)
+        assert payload["sub"] == "u-del"
+
+        await db.delete(user)
+        await db.commit()
+
+        with pytest.raises(HTTPException) as exc:
+            await get_current_user(_request(), token, db)
+        assert exc.value.status_code == 401
+
+    async def test_disabled_account_is_403(self, db):
+        await _add_user(db, id="u-uoff", email="uoff@test.com", is_active=False)
+        token = create_access_token({"sub": "u-uoff"})
+
+        with pytest.raises(HTTPException) as exc:
+            await get_current_user(_request(), token, db)
+        assert exc.value.status_code == 403
+        assert "disabled" in exc.value.detail.lower()
+
+    async def test_valid_bearer_returns_payload_with_single_read(self, db):
+        await _add_user(db, id="u-ok", email="ok@test.com")
+        token = create_access_token({"sub": "u-ok", "email": "ok@test.com"})
+
+        with _count_queries(db) as queries:
+            payload = await get_current_user(_request(), token, db)
+
+        assert payload["sub"] == "u-ok"
+        assert payload["email"] == "ok@test.com"
+        assert payload["type"] == "access"
+        assert len(queries) == 1
+
+    async def test_valid_cookie_returns_payload(self, db):
+        await _add_user(db, id="u-uck", email="uck@test.com")
+        token = create_access_token({"sub": "u-uck", "email": "uck@test.com"})
+
+        payload = await get_current_user(_request(cookie_token=token), None, db)
+        assert payload["sub"] == "u-uck"
+
+    async def test_cookie_for_deleted_and_disabled_accounts_fail(self, db):
+        ghost = create_access_token({"sub": "u-ghost-ck"})
+        with pytest.raises(HTTPException) as exc_missing:
+            await get_current_user(_request(cookie_token=ghost), None, db)
+        assert exc_missing.value.status_code == 401
+
+        await _add_user(db, id="u-off-ck", email="offck@test.com", is_active=False)
+        off_token = create_access_token({"sub": "u-off-ck"})
+        with pytest.raises(HTTPException) as exc_disabled:
+            await get_current_user(_request(cookie_token=off_token), None, db)
+        assert exc_disabled.value.status_code == 403
+
+    async def test_invalid_bearer_does_not_fall_back_to_valid_cookie(self, db):
+        await _add_user(db, id="u-prio", email="prio@test.com")
+        valid_cookie = create_access_token({"sub": "u-prio"})
+
+        with pytest.raises(HTTPException) as exc:
+            await get_current_user(_request(cookie_token=valid_cookie), "bad-bearer", db)
+        assert exc.value.status_code == 401
+
+
+class TestGetCurrentAdmin:
+    """Admin dependency shares the decoder and reads the user row exactly once."""
+
+    async def test_no_token_is_401_without_db_read(self, db):
+        with _count_queries(db) as queries:
+            with pytest.raises(HTTPException) as exc:
+                await get_current_admin(_request(), None, db)
+        assert exc.value.status_code == 401
+        assert queries == []
+
+    async def test_missing_user_row_is_401(self, db):
+        token = create_access_token({"sub": "ghost-admin"})
+
+        with pytest.raises(HTTPException) as exc:
+            await get_current_admin(_request(), token, db)
+        assert exc.value.status_code == 401
+
+    async def test_disabled_admin_is_403(self, db):
+        await _add_user(db, id="a-off", email="aoff@test.com", is_admin=True, is_active=False)
+        token = create_access_token({"sub": "a-off"})
+
+        with pytest.raises(HTTPException) as exc:
+            await get_current_admin(_request(), token, db)
+        assert exc.value.status_code == 403
+        assert "disabled" in exc.value.detail.lower()
+
+    async def test_non_admin_user_is_403(self, db):
+        await _add_user(db, id="a-reg", email="areg@test.com", is_admin=False, is_active=True)
+        token = create_access_token({"sub": "a-reg"})
+
+        with pytest.raises(HTTPException) as exc:
+            await get_current_admin(_request(), token, db)
+        assert exc.value.status_code == 403
+        assert "admin" in exc.value.detail.lower()
+
+    async def test_active_admin_bearer_uses_single_db_read(self, db):
+        await _add_user(db, id="a-ok", email="aok@test.com", is_admin=True, is_active=True)
+        token = create_access_token({"sub": "a-ok"})
+
+        with _count_queries(db) as queries:
+            admin = await get_current_admin(_request(), token, db)
+
+        assert isinstance(admin, User)
+        assert admin.id == "a-ok"
+        assert admin.is_admin is True
+        assert len(queries) == 1
+
+    async def test_active_admin_cookie_uses_single_db_read(self, db):
+        await _add_user(db, id="a-ck", email="ack@test.com", is_admin=True, is_active=True)
+        token = create_access_token({"sub": "a-ck"})
+
+        with _count_queries(db) as queries:
+            admin = await get_current_admin(_request(cookie_token=token), None, db)
+
+        assert admin.id == "a-ck"
+        assert len(queries) == 1
 
 
 class TestAttributionSideEffect:

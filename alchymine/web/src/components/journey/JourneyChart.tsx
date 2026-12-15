@@ -15,9 +15,18 @@ import type { JourneyDay } from "@/lib/api";
 const SHIFT_MIN = -2;
 const SHIFT_MAX = 2;
 
-/** Column geometry. Below this width a bar stops being readable. */
+/**
+ * Windows up to a month fit within narrow viewports (down to 320px)
+ * without horizontal scrolling; wider windows (e.g. 90 days) keep a
+ * readable minimum column width inside a keyboard-scrollable region.
+ */
+const COMPACT_WINDOW_MAX = 30;
+
+/** Column geometry for scrollable windows. Below this width a bar stops being readable. */
 const COLUMN_MIN_PX = 10;
 const COLUMN_GAP_PX = 3;
+/** Tighter gap for 8–30 day windows so 30 bars stay legible down to 320px. */
+const COMPACT_COLUMN_GAP_PX = 2;
 
 /** The shortest a non-zero bar may be drawn, so a single practice shows. */
 const MIN_BAR_PERCENT = 8;
@@ -95,8 +104,12 @@ export default function JourneyChart({ days }: JourneyChartProps) {
     (most, day) => Math.max(most, day.completed),
     0,
   );
-  const trackWidth =
-    days.length * COLUMN_MIN_PX + Math.max(days.length - 1, 0) * COLUMN_GAP_PX;
+  const isScrollable = days.length > COMPACT_WINDOW_MAX;
+  const columnGap =
+    !isScrollable && days.length > 7 ? COMPACT_COLUMN_GAP_PX : COLUMN_GAP_PX;
+  const trackWidth = isScrollable
+    ? days.length * COLUMN_MIN_PX + Math.max(days.length - 1, 0) * COLUMN_GAP_PX
+    : undefined;
 
   const first = days[0];
   const last = days[days.length - 1];
@@ -105,7 +118,7 @@ export default function JourneyChart({ days }: JourneyChartProps) {
   return (
     <section
       aria-labelledby="journey-chart-heading"
-      className="card-surface px-4 py-5 sm:px-6 sm:py-6"
+      className="card-surface min-w-0 px-4 py-5 sm:px-6 sm:py-6"
     >
       <h2
         id="journey-chart-heading"
@@ -119,10 +132,31 @@ export default function JourneyChart({ days }: JourneyChartProps) {
         at the bottom to +{SHIFT_MAX} at the top, against the line at 0.
       </p>
 
-      {/* The window can be ninety columns wide. It scrolls inside this
-          box so the page itself never does. */}
-      <div className="overflow-x-auto -mx-1 px-1 pb-1">
-        <div style={{ minWidth: `${trackWidth}px` }}>
+      {/* Windows up to 30 days fit inside the card without scrolling down to
+          320px. Wider windows (90 days) scroll inside this keyboard-focusable
+          region so the page itself never does; `relative` here and on each
+          list item keeps `sr-only` spans inside the scroll clip instead of
+          inflating document.scrollWidth. */}
+      <div
+        className={
+          isScrollable
+            ? "relative overflow-x-auto -mx-1 px-1 pb-1 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60 focus-visible:ring-offset-2 focus-visible:ring-offset-bg"
+            : "relative overflow-x-auto -mx-1 px-1 pb-1"
+        }
+        {...(isScrollable
+          ? {
+              role: "region",
+              tabIndex: 0,
+              "aria-label": `${days.length}-day practice and integration chart`,
+            }
+          : {})}
+      >
+        <div
+          className="w-full"
+          style={
+            trackWidth !== undefined ? { minWidth: `${trackWidth}px` } : undefined
+          }
+        >
           {/* `role="list"` is redundant markup that is not redundant in
               practice: Safari with VoiceOver drops list semantics from a
               `<ul>` styled `list-style: none`, and every column's
@@ -130,14 +164,16 @@ export default function JourneyChart({ days }: JourneyChartProps) {
               so the attribute is the only guard. */}
           <ul
             role="list"
-            className="flex items-stretch list-none p-0 m-0"
-            style={{ gap: `${COLUMN_GAP_PX}px` }}
+            className="flex w-full items-stretch list-none p-0 m-0"
+            style={{ gap: `${columnGap}px` }}
           >
             {days.map((day) => (
               <li
                 key={day.day_key}
-                className="flex-1 flex flex-col"
-                style={{ minWidth: `${COLUMN_MIN_PX}px` }}
+                className="relative flex-1 min-w-0 flex flex-col"
+                style={
+                  isScrollable ? { minWidth: `${COLUMN_MIN_PX}px` } : undefined
+                }
               >
                 <span className="sr-only">{describeJourneyDay(day)}</span>
 
@@ -177,7 +213,7 @@ export default function JourneyChart({ days }: JourneyChartProps) {
                   <span className="absolute inset-x-0 top-1/2 h-px bg-white/40" />
                   {day.average_shift !== null && (
                     <span
-                      className="absolute w-[7px] h-[7px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-accent ring-1 ring-accent-light/60"
+                      className="absolute w-[6px] h-[6px] sm:w-[7px] sm:h-[7px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-accent ring-1 ring-accent-light/60"
                       style={{
                         left: "50%",
                         top: `${shiftOffsetPercent(day.average_shift)}%`,
@@ -189,19 +225,29 @@ export default function JourneyChart({ days }: JourneyChartProps) {
             ))}
           </ul>
 
-          {/* Three anchors rather than a label per column: at ninety days
-              a column is ten pixels wide and no date fits in one. The
-              exact day of every column is in its description above. */}
-          <div
-            aria-hidden="true"
-            className="flex justify-between mt-2 font-mono text-[11px] text-text/60"
-          >
-            <span>{shortDayLabel(parseDayKey(first.day_key))}</span>
-            {days.length > 2 && (
-              <span>{shortDayLabel(parseDayKey(middle.day_key))}</span>
-            )}
-            <span>{shortDayLabel(parseDayKey(last.day_key))}</span>
-          </div>
+          {/* Three anchors rather than a label per column: at thirty or ninety
+              days no per-column date fits. The exact day of every column is in
+              its description above. */}
+          {days.length > 0 && (
+            <div
+              aria-hidden="true"
+              className="flex items-center justify-between gap-2 mt-2 font-mono text-[11px] text-text/60"
+            >
+              <span className="whitespace-nowrap">
+                {shortDayLabel(parseDayKey(first.day_key))}
+              </span>
+              {days.length > 2 && (
+                <span className="whitespace-nowrap text-center">
+                  {shortDayLabel(parseDayKey(middle.day_key))}
+                </span>
+              )}
+              {days.length > 1 && (
+                <span className="whitespace-nowrap text-right">
+                  {shortDayLabel(parseDayKey(last.day_key))}
+                </span>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </section>

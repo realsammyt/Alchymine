@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 const CATEGORIES = [
   { value: "general", label: "General" },
@@ -10,160 +10,110 @@ const CATEGORIES = [
   { value: "other", label: "Other" },
 ];
 
+const field = "block w-full min-h-11 bg-black/30 border border-white/50 rounded-lg px-3 py-2 text-base text-text focus-visible:ring-2 focus-visible:ring-primary";
+
 interface FeedbackFormProps {
   isOpen: boolean;
   onClose: () => void;
-  pageUrl?: string;
 }
 
-export default function FeedbackForm({
-  isOpen,
-  onClose,
-  pageUrl,
-}: FeedbackFormProps) {
-  const [category, setCategory] = useState("general");
-  const [message, setMessage] = useState("");
-  const [email, setEmail] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-  const [submitted, setSubmitted] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+export default function FeedbackForm({ isOpen, onClose }: FeedbackFormProps) {
+  // Closing discards the draft and isolates late replies from the next form.
+  return isOpen ? <FeedbackDialog onClose={onClose} /> : null;
+}
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setSubmitting(true);
+function FeedbackDialog({ onClose }: { onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const dismiss = useRef<HTMLButtonElement>(null);
+  const title = useId();
+  const hint = useId();
+  const [status, setStatus] = useState<"idle" | "sending" | "sent" | "error">("idle");
+  const [short, setShort] = useState(false);
+  const pending = status === "sending";
+
+  useEffect(() => {
+    const element = dialog.current!;
+    const opener = document.activeElement;
+    element.showModal();
+    return () => {
+      element.close();
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (status === "sent") dismiss.current?.focus();
+  }, [status]);
+
+  async function send(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (pending) return;
+    const values = new FormData(event.currentTarget);
+    const message = String(values.get("message") ?? "").trim();
+    if (message.length < 10) {
+      setShort(true);
+      event.currentTarget.querySelector("textarea")?.focus();
+      return;
+    }
+    setStatus("sending");
     try {
       const { submitFeedback } = await import("@/lib/api");
       await submitFeedback({
-        category,
+        category: String(values.get("category")),
         message,
-        email: email || undefined,
-        page_url: pageUrl,
+        email: String(values.get("email") ?? "").trim() || undefined,
       });
-      setSubmitted(true);
+      setStatus("sent");
     } catch {
-      setError("Something went wrong. Please try again.");
-    } finally {
-      setSubmitting(false);
+      setStatus("error");
     }
-  };
-
-  const handleClose = () => {
-    setSubmitted(false);
-    setMessage("");
-    setEmail("");
-    setCategory("general");
-    setError(null);
-    onClose();
-  };
-
-  if (!isOpen) return null;
+  }
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
-      onClick={handleClose}
+    <dialog
+      ref={dialog}
+      aria-labelledby={title}
+      onCancel={event => { event.preventDefault(); onClose(); }}
+      className="m-auto w-[calc(100%-2rem)] max-w-md max-h-[90dvh] overflow-y-auto bg-surface text-text border border-white/30 rounded-2xl p-5 shadow-2xl backdrop:bg-black/70"
     >
-      <div
-        className="bg-surface border border-white/10 rounded-2xl p-6 w-full max-w-md shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {submitted ? (
-          <div className="text-center py-8">
-            <p className="text-2xl mb-3">Thank you</p>
-            <p className="text-text/60 font-body">
-              Your feedback helps improve Alchymine for everyone.
-            </p>
-            <button
-              onClick={handleClose}
-              className="mt-6 px-6 py-2 bg-primary/10 text-primary rounded-lg text-sm hover:bg-primary/20 transition-colors"
-            >
-              Close
-            </button>
-          </div>
-        ) : (
-          <>
-            <div className="flex items-center justify-between mb-5">
-              <h2 className="font-display text-lg text-text">Share Feedback</h2>
-              <button
-                onClick={handleClose}
-                className="text-text/40 hover:text-text/80 transition-colors"
-                aria-label="Close feedback form"
-              >
-                <svg
-                  className="w-5 h-5"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                >
-                  <path d="M18 6 6 18M6 6l12 12" />
-                </svg>
-              </button>
-            </div>
-
-            <form onSubmit={handleSubmit} className="space-y-4">
-              <div>
-                <label className="block text-xs text-text/50 mb-1 font-body uppercase tracking-wide">
-                  Category
-                </label>
-                <select
-                  value={category}
-                  onChange={(e) => setCategory(e.target.value)}
-                  className="w-full bg-black/30 border border-white/10 rounded-lg px-3 py-2 text-sm text-text focus:outline-none focus:border-primary/50"
-                >
-                  {CATEGORIES.map((c) => (
-                    <option key={c.value} value={c.value}>
-                      {c.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs text-text/50 mb-1 font-body uppercase tracking-wide">
-                  Message
-                </label>
-                <textarea
-                  value={message}
-                  onChange={(e) => setMessage(e.target.value)}
-                  rows={4}
-                  required
-                  minLength={10}
-                  maxLength={2000}
-                  placeholder="Tell us what's on your mind..."
-                  className="w-full bg-black/30 border border-white/10 rounded-lg px-3 py-2 text-sm text-text placeholder-text/30 focus:outline-none focus:border-primary/50 resize-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs text-text/50 mb-1 font-body uppercase tracking-wide">
-                  Email (optional)
-                </label>
-                <input
-                  type="email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="reply@example.com"
-                  className="w-full bg-black/30 border border-white/10 rounded-lg px-3 py-2 text-sm text-text placeholder-text/30 focus:outline-none focus:border-primary/50"
-                />
-              </div>
-
-              {error && (
-                <p className="text-red-400 text-sm font-body">{error}</p>
-              )}
-
-              <button
-                type="submit"
-                disabled={submitting || message.length < 10}
-                className="w-full py-2.5 bg-primary text-bg rounded-lg text-sm font-body font-medium hover:bg-primary/90 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-              >
-                {submitting ? "Sending..." : "Send Feedback"}
-              </button>
-            </form>
-          </>
-        )}
+      <div className="flex items-center justify-between gap-3 mb-3">
+        <h2 id={title} className="font-display text-2xl">
+          {status === "sent" ? "Thank you" : "Share feedback"}
+        </h2>
+        <button ref={dismiss} type="button" onClick={onClose} className="min-h-11 text-primary underline">
+          Close
+        </button>
       </div>
-    </div>
+      {status === "sent" ? (
+        <p role="status">Your feedback is in the team’s inbox.</p>
+      ) : (
+        <form onSubmit={send} className="space-y-4">
+          <p className="text-sm text-text/85">An administrator will read your message. Please leave out private notes, account details and health information.</p>
+          <label className="block space-y-1">
+            <span>Category</span>
+            <select name="category" defaultValue="general" className={field} disabled={pending}>
+              {CATEGORIES.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}
+            </select>
+          </label>
+          <label className="block space-y-1">
+            <span>Message</span>
+            <textarea name="message" rows={4} required minLength={10} maxLength={2000}
+              className={field} readOnly={pending} aria-describedby={hint} aria-invalid={short}
+              onChange={() => setShort(false)} />
+          </label>
+          <p id={hint} className="text-sm text-text/85" role={short ? "alert" : undefined}>
+            {short ? "Please add more detail. Use at least 10 characters without extra spaces." : "10 to 2,000 characters."}
+          </p>
+          <label className="block space-y-1">
+            <span>Email for a reply (optional)</span>
+            <input name="email" type="email" maxLength={254} autoComplete="email" className={field} readOnly={pending} />
+          </label>
+          {status === "error" && <p role="alert" className="text-red-300">We couldn’t confirm receipt. Check your details and try again.</p>}
+          <button type="submit" disabled={pending} className="w-full min-h-11 bg-primary text-bg rounded-lg font-medium">
+            {pending ? "Sending…" : "Send feedback"}
+          </button>
+        </form>
+      )}
+    </dialog>
   );
 }

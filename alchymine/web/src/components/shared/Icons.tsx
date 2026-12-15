@@ -210,6 +210,12 @@ const TRUST_ICONS: Record<string, React.ComponentType<IconProps>> = {
 };
 
 const NAV_ICONS: Record<string, React.ComponentType<IconProps>> = {
+  compass: (props) => (
+    <Icon {...props}>
+      <circle cx="12" cy="12" r="10" />
+      <path d="m16.5 7.5-3 6-6 3 3-6z" />
+    </Icon>
+  ),
   home: HomeIcon,
   spiral: SpiralIcon,
   brain: BrainIcon,
