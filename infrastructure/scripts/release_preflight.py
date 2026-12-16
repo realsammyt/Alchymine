@@ -474,6 +474,21 @@ def backup_probe() -> bytes:
     return probe
 
 
+def check_certificate(cert: bytes) -> None:
+    # OpenSSL 3.0 exits after -checkend, even when -checkhost is also supplied.
+    # A name mismatch alone can exit zero, so require its affirmative result.
+    try:
+        run("openssl", "x509", "-noout", "-checkend", "0", data=cert)
+    except subprocess.CalledProcessError:
+        raise Refusal("The TLS certificate is expired or could not be read.") from None
+    mismatch = "Could not confirm the TLS certificate covers alchymine.com."
+    try:
+        result = run("openssl", "x509", "-noout", "-checkhost", "alchymine.com", data=cert)
+    except subprocess.CalledProcessError:
+        raise Refusal(mismatch) from None
+    require(result.strip() == b"Hostname alchymine.com does match certificate", mismatch)
+
+
 def health() -> None:
     phase("installation, resources and services")
     require(
@@ -510,10 +525,7 @@ def health() -> None:
     cert = docker(
         "exec", "alchymine-nginx", "cat", "/etc/letsencrypt/live/alchymine.com/fullchain.pem"
     )
-    output = run(
-        "openssl", "x509", "-noout", "-checkend", "0", "-checkhost", "alchymine.com", data=cert
-    )
-    require(b"does match" in output, "Check the TLS certificate.")
+    check_certificate(cert)
     phase("broker headroom")
     report = docker(
         "exec",

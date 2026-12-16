@@ -4,15 +4,22 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, call
 
 import pytest
+from cryptography import x509
 from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from infrastructure.scripts import release_preflight as pre
+
+_run_command = pre.run
 
 
 @pytest.fixture(autouse=True)
@@ -23,6 +30,65 @@ def isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(
         pre.http.client, "HTTPSConnection", Mock(side_effect=AssertionError("network"))
     )
+
+
+def test_certificate_checks_expiry_and_requires_an_explicit_name_match(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cert = b"fixture"
+    expiry = call("openssl", "x509", "-noout", "-checkend", "0", data=cert)
+    host = call("openssl", "x509", "-noout", "-checkhost", "alchymine.com", data=cert)
+    for result in (
+        b"",
+        b"Certificate will not expire",
+        b"Hostname alchymine.com does NOT match certificate",
+        b"Hostname other.test does match certificate",
+        subprocess.CalledProcessError(1, "openssl"),
+    ):
+        run = Mock(side_effect=[b"Certificate will not expire", result])
+        monkeypatch.setattr(pre, "run", run)
+        with pytest.raises(pre.Refusal, match="covers alchymine.com"):
+            pre.check_certificate(cert)
+        assert run.call_args_list == [expiry, host]
+    run = Mock(side_effect=subprocess.CalledProcessError(1, "openssl", stderr=b"private"))
+    monkeypatch.setattr(pre, "run", run)
+    with pytest.raises(pre.Refusal, match="expired") as err:
+        pre.check_certificate(cert)
+    assert "private" not in str(err.value)
+    assert run.call_args_list == [expiry]
+
+
+@pytest.mark.skipif(not shutil.which("openssl"), reason="requires the OpenSSL CLI")
+def test_real_openssl_accepts_only_current_site_certificates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pre, "run", _run_command)
+    now = datetime.now(UTC)
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "alchymine.com")])
+
+    def certificate(host: str, days: int) -> bytes:
+        return (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(days=2))
+            .not_valid_after(now + timedelta(days=days))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName(host)]), critical=False)
+            .sign(key, hashes.SHA256())
+            .public_bytes(serialization.Encoding.PEM)
+        )
+
+    good = certificate("alchymine.com", 1)
+    other = certificate("other.test", 1)
+    pre.check_certificate(good + other)
+    with pytest.raises(pre.Refusal, match="covers alchymine.com"):
+        pre.check_certificate(other + good)
+    for bad in (certificate("alchymine.com", -1), b"unreadable"):
+        with pytest.raises(pre.Refusal, match="expired"):
+            pre.check_certificate(bad)
 
 
 @pytest.mark.parametrize("sender", [b"", b"EMAIL_FROM=\n", b"EMAIL_FROM=noreply@alchymine.app\n"])
