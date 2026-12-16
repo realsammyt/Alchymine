@@ -1,0 +1,72 @@
+name: Release preflight
+
+# A manual operation on the reviewed default branch. No caller-provided
+# command, image, database, path, host or revision reaches the server.
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "Inspect only, retain a protected backup and rehearse, or also prepare the 0.26.2 host"
+        required: true
+        type: choice
+        default: inspect
+        options:
+          - inspect
+          - rehearse
+          - prepare-legacy
+
+permissions: {}
+concurrency:
+  group: production-preflight
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Check the production upgrade
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    steps:
+      - name: Check the configured SSH host identity
+        env:
+          HOST_FINGERPRINT: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
+        run: |
+          if [[ ! "$HOST_FINGERPRINT" =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]]; then
+            echo "::error::Verify the SSH host fingerprint before connecting."
+            exit 1
+          fi
+      - name: Check this commit on the deployment host
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2
+        env:
+          RELEASE_BACKUP_PROBE: ${{ secrets.RELEASE_BACKUP_PROBE }}
+        with:
+          envs: RELEASE_BACKUP_PROBE
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          passphrase: ${{ secrets.DEPLOY_SSH_PASSPHRASE }}
+          fingerprint: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
+          command_timeout: 25m
+          script: |
+            set +x
+            set -euo pipefail
+            umask 077
+            cd /home/alchymine/Alchymine
+            test "$(id -un)" = alchymine
+            test -d deploys && test ! -L deploys
+            exec 8>>deploys/archive.lock
+            flock -n 8 || { echo "Another release is running."; exit 1; }
+            exec 9>>deploys/deploy.lock
+            flock -n 9 || { echo "Another deployment is running."; exit 1; }
+            operation="${{ inputs.operation == 'prepare-legacy' && 'prepare-legacy' || inputs.operation == 'rehearse' && 'rehearse' || 'inspect' }}"
+            revision="${{ github.sha }}"
+            [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+            work=$(mktemp -d)
+            trap 'rm -rf -- "$work"' EXIT
+            curl --fail --silent --show-error --location --proto '=https' --retry 2 --max-time 120 \
+              "https://github.com/realsammyt/Alchymine/archive/$revision.tar.gz" -o "$work/source.tgz"
+            # The enclosing scratch directory is private. Allow the unprivileged
+            # migration container to read the two bind-mounted public source paths.
+            (umask 022 && tar xzf "$work/source.tgz" --no-same-owner --strip-components=1 -C "$work")
+            python3 -I "$work/infrastructure/scripts/release_preflight.py" "$operation"

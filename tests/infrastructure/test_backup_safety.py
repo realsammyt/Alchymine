@@ -209,6 +209,21 @@ class BackupScripts(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("docker exec -i alchymine-db pg_dump -U alchymine -d alchymine", self.calls())
 
+    def test_required_container_never_falls_back_to_local_database(self) -> None:
+        archive = str(self.archive(ARCHIVE))
+        for name, args in (
+            ("backup-db.sh", (str(self.backups),)),
+            ("restore-db.sh", (archive, "restore_drill")),
+        ):
+            with self.subTest(name=name):
+                result = self.run_script(
+                    name, *args, REQUIRE_CONTAINER="1", FAKE_CONTAINERS="other-db"
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("No fallback", result.stderr)
+                for tool in ("psql", "pg_dump", "pg_restore"):
+                    self.assertNotIn(tool, self.calls())
+
     def test_bad_settings_are_rejected_before_any_tool_runs(self) -> None:
         for env in (
             {"POSTGRES_DB": "x;rm -rf ~"},

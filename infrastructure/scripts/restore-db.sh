@@ -15,6 +15,7 @@
 #
 # Environment variables (same defaults as backup-db.sh):
 #   POSTGRES_USER, POSTGRES_DB, POSTGRES_HOST, POSTGRES_PORT, POSTGRES_CONTAINER
+#   REQUIRE_CONTAINER=1 refuses fallback to local PostgreSQL tools
 #
 # Putting a backup back into production is deliberately not scripted; see
 # docs/operations/report-backups.md.
@@ -81,6 +82,8 @@ if container_running; then
     CONN=(-U "${POSTGRES_USER}")
     PSQL_HINT="docker exec -it ${POSTGRES_CONTAINER} psql -U ${POSTGRES_USER} -d ${TARGET_DB}"
     DROP_HINT="docker exec ${POSTGRES_CONTAINER} dropdb -U ${POSTGRES_USER} ${TARGET_DB}"
+elif [[ ${REQUIRE_CONTAINER:-0} == 1 ]]; then
+    fail "Expected database container is unavailable. No fallback permitted."
 elif command -v pg_restore >/dev/null 2>&1 && command -v psql >/dev/null 2>&1; then
     MODE="local tools (${POSTGRES_HOST}:${POSTGRES_PORT})"
     run_pg() { "$@"; }

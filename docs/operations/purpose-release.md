@@ -33,9 +33,37 @@ The rolling path accepts an absent or stopped worker. Check why it stopped and i
 
 ### Verify the deployment channel
 
-Set `DEPLOY_HOST_FINGERPRINT` in the GitHub environment used for release and diagnosis. Verify the server’s key via the provider console. For an Ed25519 server key, run `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256` there and use only the `SHA256:` field. Compare independently before accepting a changed key. See [the SSH action’s host verification instructions](https://github.com/appleboy/ssh-action/blob/v1.0.3/README.md). The Diagnose workflow is read-only. It cannot install, rotate credentials, restart services or recover a deployment.
+Set `DEPLOY_HOST_FINGERPRINT` in the GitHub production environment. [Verify the key selected by the SSH action](../guides/deployment-guide.md#deployment-secrets) through the provider console. It can differ from the key your terminal selects. The Diagnose workflow is read-only. It cannot install, rotate credentials, restart services or recover a deployment.
 
 Pass `--env-file .env.production` for Compose interpolation. The API and worker each receive an explicit list of variables. An extra setting in that file does not automatically reach a container. Check a new setting in [the service definitions](../../infrastructure/docker-compose.yml) and the [production overrides](../../infrastructure/docker-compose.prod.yml) before relying on it. The new Redis definition passes a hashed default-user ACL on stdin, requires authentication and uses `noeviction`. Check that unauthenticated requests fail, the health check succeeds and memory has headroom. Queue writes can fail at the limit. Treat those failures as urgent, and never clear the queue to make space. See [Redis memory management](https://redis.io/docs/latest/develop/reference/eviction/).
+
+### Run the hosted preflight
+
+For the existing `alchymine.com` installation, open **Actions → Release preflight → Run workflow** on the default branch. Check the run’s commit against the release candidate. The workflow takes the deployment locks and uses a separate source archive. It cannot publish a release. Choose the operation for this maintenance window.
+
+| Operation | What happens |
+| --- | --- |
+| `inspect` | Check service health, resources, certificate, nginx mounts, configuration and key continuity. Check the sender domain with a read-only Resend request. Count outstanding jobs and read the live schema. No backup, mail or service changes. |
+| `rehearse` | Also take a protected backup and restore it on the same host in a disposable PostgreSQL container without external networking. Compare revision and public table count, migrate the copy to 0023, check the sealed marker and confirm the source revision and table count stayed unchanged. |
+| `prepare-legacy` | Only for 0.26.2. Repeat the rehearsal before making any changes. Fill missing public URL settings and correct an absent, blank or obsolete default sender to `noreply@alchymine.com`. If identical files have stale mounts, syntax-test fresh mounts and recreate only nginx with its existing image and Compose project. Expect a brief traffic interruption in that case. |
+
+The first two operations stop with a preparation notice when the older installation still needs changes. Different nginx file contents, unexpected Compose files during proxy replacement or changed credentials require manual review. Never retry a failed switch blindly. Check the existing upstream and the public site before publishing. The application rollout leaves the running Redis and nginx images in place. Schedule their upgrades separately.
+
+Before a rehearsal, seal the public phrase `release probe` on a trusted machine using the separately protected copy of the existing Fernet key. This example needs Python with `cryptography` and an authenticated GitHub CLI. It passes only ciphertext to GitHub. The worker checks it after migration without reading any customer record. A mismatch blocks preparation. If the saved key is missing, recover the original from trusted storage before proceeding.
+
+```bash
+python3 - <<'PY'
+from getpass import getpass
+from subprocess import run
+from cryptography.fernet import Fernet
+
+marker = Fernet(getpass("Existing data encryption key: ").encode()).encrypt(b"release probe")
+run(["gh", "secret", "set", "RELEASE_BACKUP_PROBE", "--env", "production",
+     "-R", "realsammyt/Alchymine"], input=marker, check=True)
+PY
+```
+
+Each drill keeps a separate `0600` archive under `backups/release-*/` on the host. Review these directories under the backup retention policy. Routine top-level pruning skips them. The archive contains private data. Keep it out of CI artifacts and protect an off-host copy separately. If a run is interrupted, check for a leftover `alchymine-drill-*` container before retrying. Confirm its exact identity and that the run has ended before stopping it. For a manual drill, follow [the backup guide](report-backups.md).
 
 ### Rehearse with the exact images
 

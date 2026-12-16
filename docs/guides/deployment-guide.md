@@ -379,8 +379,16 @@ Configure the `production` environment, restrict deployment refs and choose revi
 | `DEPLOY_SSH_KEY` | Dedicated private key matching that account’s authorized public key |
 | `DEPLOY_SSH_PASSPHRASE` | The key passphrase if used |
 | `DEPLOY_HOST_FINGERPRINT` | The server host key fingerprint, including the `SHA256:` prefix |
+| `RELEASE_BACKUP_PROBE` | A sealed test phrase for the [restore rehearsal](../operations/purpose-release.md#run-the-hosted-preflight). Never upload the database encryption key. |
 
-Read the fingerprint on the provider’s trusted console. For an Ed25519 host key use `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256`. Copy the fingerprint field only. Check which host key the server presents. Never substitute the user’s login key fingerprint. The [SSH action](https://github.com/appleboy/ssh-action/blob/v1.0.3/README.md) verifies the server identity. Investigate a mismatch independently before changing the pin.
+Read the **server** fingerprints on the provider’s trusted console. The [SSH action](https://github.com/appleboy/ssh-action/blob/0ff4204d59e8e51228ff73bce53f80d53301dee2/README.md) and your local SSH client can select different host keys. For example, the hosted action selected ECDSA while OpenSSH used Ed25519 on the same server.
+
+```bash
+ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub -E sha256
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256
+```
+
+Pin only the independently verified `SHA256:` field for the host key selected by the action. Never use the deploy account’s login key fingerprint. Investigate a mismatch through the provider console before changing the pin. Run Diagnose after confirming the server identity.
 
 Set the repository variable `NEXT_PUBLIC_SITE_URL` to the release’s lowercase HTTPS origin with no trailing slash. It defaults to `https://alchymine.com`. Match the host settings and [public downloads](../marketing/assets.md). Check the server can pull the tagged GHCR images. A separate domain also needs its own reviewed certificate and links.
 

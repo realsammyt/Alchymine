@@ -482,7 +482,10 @@ class TestReleaseWorkflow:
             assert f'--{image} "$IMAGE_PREFIX-{image}:$VERSION"' in smoke
 
 
-@pytest.mark.parametrize(("workflow", "job"), [("release", "deploy"), ("diagnose", "inspect")])
+@pytest.mark.parametrize(
+    ("workflow", "job"),
+    [("release", "deploy"), ("diagnose", "inspect"), ("release-preflight", "verify")],
+)
 def test_production_access_checks_the_ssh_server_identity(workflow: str, job: str) -> None:
     config = load_yaml(GITHUB_DIR / "workflows" / f"{workflow}.yml")["jobs"][job]
     assert config["environment"] == "production"
@@ -496,6 +499,34 @@ def test_production_access_checks_the_ssh_server_identity(workflow: str, job: st
         and "exit 1" in step["run"]
         for step in steps[: steps.index(ssh)]
     )
+
+
+def test_preflight_is_manual_with_fixed_operations_and_release_locks() -> None:
+    config = load_yaml(GITHUB_DIR / "workflows" / "release-preflight.yml")
+    triggers = config.get("on", config.get(True, {}))
+    assert list(triggers) == ["workflow_dispatch"]
+    fields = triggers["workflow_dispatch"]["inputs"]
+    assert list(fields) == ["operation"]
+    assert fields["operation"]["default"] == "inspect"
+    assert fields["operation"]["options"] == ["inspect", "rehearse", "prepare-legacy"]
+    assert config["permissions"] == {}
+    job = config["jobs"]["verify"]
+    assert (
+        job["if"]
+        == "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+    )
+    ssh = next(step["with"] for step in job["steps"] if "with" in step)
+    script = ssh["script"]
+    assert "${{ inputs.operation }}" not in script
+    assert "${{ github.sha }}" in script
+    assert "archive/$revision.tar.gz" in script
+    assert (
+        script.index("flock -n 8")
+        < script.index("flock -n 9")
+        < script.index("release_preflight.py")
+    )
+    for unsafe in ("sudo", "docker logs", "git pull", "source .env", "set -x"):
+        assert unsafe not in script
 
 
 def test_production_diagnostics_are_read_only_and_fixed() -> None:
