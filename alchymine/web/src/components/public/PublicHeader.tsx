@@ -31,8 +31,8 @@ export default function PublicHeader({ landing = false }: { landing?: boolean })
         }}
       >
         {user
-          ? <Link href="/dashboard">Dashboard</Link>
-          : <Link href="/login">Sign in</Link>}
+          ? <Link href="/dashboard" prefetch={false}>Dashboard</Link>
+          : <Link href="/login" prefetch={false}>Sign in</Link>}
         <button
           ref={toggle}
           type="button"

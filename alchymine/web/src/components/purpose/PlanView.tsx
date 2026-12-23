@@ -259,8 +259,8 @@ export default function PlanView({
             <p>Save a copy and open it in the planner there. With a beta invitation you can keep your path in an account instead. You’ll preview this browser copy before anything is saved.</p>
             <div className="path-actions">
               <PortableCopy path={path} />
-              <Link className={underline} href="/login?from=purpose">Sign in</Link>
-              <Link className={underline} href="/signup?from=purpose">Use an invitation</Link>
+              <Link className={underline} href="/login?from=purpose" prefetch={false}>Sign in</Link>
+              <Link className={underline} href="/signup?from=purpose" prefetch={false}>Use an invitation</Link>
             </div>
           </section>
         )}
@@ -303,8 +303,8 @@ export default function PlanView({
             {!device && <>
               <p className="path-hint">Already invited? Download your plan before leaving. An unsaved plan won’t follow you when you sign in.</p>
               <div className="path-actions">
-                <Link className={underline} href="/login?from=purpose" onClick={confirmExit}>Sign in</Link>
-                <Link className={underline} href="/signup?from=purpose" onClick={confirmExit}>Use an invitation</Link>
+                <Link className={underline} href="/login?from=purpose" prefetch={false} onClick={confirmExit}>Sign in</Link>
+                <Link className={underline} href="/signup?from=purpose" prefetch={false} onClick={confirmExit}>Use an invitation</Link>
               </div>
             </>}
           </section>

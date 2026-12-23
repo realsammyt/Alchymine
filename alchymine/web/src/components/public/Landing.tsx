@@ -81,7 +81,7 @@ function Invitations() {
       <div>
         <h2>Have an invitation?</h2>
         <p>Use your invitation code to create a profile and save your path across devices.</p>
-        <Link className="welcome-link" href="/signup">Create account</Link>
+        <Link className="welcome-link" href="/signup" prefetch={false}>Create account</Link>
       </div>
       <div>
         <h2>Join the waitlist</h2>

@@ -109,7 +109,7 @@ export default function OfferInterest() {
                 Open my plan
               </Link>
               {" · "}
-              <Link className="public-link" href="/dashboard">
+              <Link className="public-link" href="/dashboard" prefetch={false}>
                 Go to my dashboard
               </Link>
             </div>
@@ -120,7 +120,7 @@ export default function OfferInterest() {
               <h2>Request beta access</h2>
               <p>
                 Have a code?{" "}
-                <Link className="public-link" href="/signup">
+                <Link className="public-link" href="/signup" prefetch={false}>
                   Use your invitation
                 </Link>
               </p>
