@@ -51,7 +51,7 @@ function Example() {
     <section id="how-it-works" className="welcome-section welcome-example" aria-labelledby="example-heading">
       <div>
         <h2 id="example-heading">How it works</h2>
-        <p>Start with something you noticed. Choose a direction to explore and a small way to try it. Come back to see what you learned.</p>
+        <p>Start with something you noticed. Choose a direction to explore and a small way to try it. Come back to see what you learned. After a few tries, look across them for what keeps coming back.</p>
         <fieldset>
           <legend>Explore an example</legend>
           {examples.map((example, i) => (
@@ -150,7 +150,7 @@ export default function Landing() {
         </section>
         <section className="welcome-section welcome-trust" id="ethics">
           <h2>First, do no harm</h2>
-          <p>You choose what to write and what to keep. Guest reflections stay in this browser unless you choose to copy them to your account. Saved account plans are encrypted at rest. We don’t send your purpose notes to AI.</p>
+          <p>You choose what to write and what to keep. Guest reflections stay in this browser unless you save a file or copy them to your account. Saved account plans are encrypted at rest. We don’t send your purpose notes to AI.</p>
           <Link className="welcome-link" href="/privacy">Privacy and data choices</Link>
         </section>
         <Invitations />

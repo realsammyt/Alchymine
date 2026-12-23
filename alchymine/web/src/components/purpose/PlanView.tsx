@@ -4,7 +4,7 @@ import { useState } from "react";
 import Link from "next/link";
 import type { PurposeExperiment, PurposePath } from "@/lib/purpose";
 import { anchorDayLabel, parseDayKey } from "@/lib/localDay";
-import { purposeText, reviewCalendar } from "@/lib/purposeExport";
+import { pathCopy, purposeText, reminderCalendar, reviewCalendar } from "@/lib/purposeExport";
 import { countPublicEvent } from "@/lib/publicMetrics";
 import ShareLink from "@/components/public/ShareLink";
 import WaitlistForm from "@/components/public/WaitlistForm";
@@ -36,12 +36,48 @@ export function TextCopy({ path, label = "Download plan and notes", guest = fals
   );
 }
 
-function Takeaway({ path, current, guest }: { path: PurposePath; current: PurposeExperiment; guest: boolean }) {
-  const [failedDay, setFailedDay] = useState<string | null>(null);
+/** Save the path as a file the planner can open again on any device. */
+function PortableCopy({ path }: { path: PurposePath }) {
+  return (
+    <button type="button" className={underline}
+      onClick={() => download("my-purpose-path.json", "application/json", pathCopy(path))}>
+      Save a copy to open later
+    </button>
+  );
+}
 
-  function downloadReview() {
+/** Pick a file saved by PortableCopy. It is read here and never uploaded. */
+export function OpenCopy({ onOpen }: { onOpen: (file: File) => Promise<boolean> }) {
+  const [failed, setFailed] = useState(false);
+  return (
+    <div>
+      <label className={underline + " path-file"}>
+        Open a copy I saved
+        <input type="file" className="sr-only" accept=".json,.txt" onChange={async (event) => {
+          const input = event.currentTarget;
+          const file = input.files?.[0];
+          if (!file) return;
+          setFailed(false);
+          if (await onOpen(file).catch(() => false)) return;
+          // Let someone choose the same file again after a failure.
+          input.value = "";
+          setFailed(true);
+        }} />
+      </label>
+      {failed && <p className="path-hint" role="alert">
+        We couldn’t open that file. Look for “my-purpose-path.json”. The plain text download is for reading and can’t be reopened here.
+      </p>}
+    </div>
+  );
+}
+
+function Reminders({ current, day }: { current: PurposeExperiment; day: string }) {
+  const [failedDay, setFailedDay] = useState<string | null>(null);
+  const [time, setTime] = useState("");
+
+  function add(name: string, build: () => string) {
     try {
-      download("review.ics", "text/calendar;charset=utf-8", reviewCalendar(current.review_day));
+      download(name, "text/calendar;charset=utf-8", build());
       setFailedDay(null);
     } catch {
       setFailedDay(current.review_day);
@@ -49,22 +85,44 @@ function Takeaway({ path, current, guest }: { path: PurposePath; current: Purpos
   }
 
   return (
+    <section className="path-takeaway" aria-labelledby="remind-title">
+      <h2 id="remind-title">Remind me</h2>
+      <button type="button" className={underline} onClick={() => add("review.ics", () => reviewCalendar(current.review_day))}>
+        Add review to calendar
+      </button>
+      {day < current.review_day && (
+        <form className="path-remind" onSubmit={(event) => {
+          event.preventDefault();
+          add("daily-reminder.ics", () => reminderCalendar(day, current.review_day, time));
+        }}>
+          <div className="path-field">
+            <label htmlFor="remind-at">A daily nudge until then</label>
+            <input id="remind-at" type="time" required value={time} onChange={(e) => setTime(e.target.value)} />
+          </div>
+          <button type="submit" className={subtle}>Add daily reminder</button>
+        </form>
+      )}
+      {failedDay === current.review_day ? (
+        <p className="path-hint" role="alert">
+          We couldn’t create the calendar file. Try again or add a reminder for {anchorDayLabel(parseDayKey(current.review_day))} in your calendar.
+        </p>
+      ) : (
+        <p className="path-hint">Open the .ics file in your calendar. It holds the date or time and a general prompt. Your plan stays out of it.</p>
+      )}
+    </section>
+  );
+}
+
+function Takeaway({ path, guest, reviewed }: { path: PurposePath; guest: boolean; reviewed: boolean }) {
+  return (
     <section className="path-takeaway" aria-labelledby="takeaway-title">
       <h2 id="takeaway-title">Take it with you</h2>
-      {!current.review && <>
-        <button type="button" className={underline} onClick={downloadReview}>
-          Add review to calendar
-        </button>
-        {failedDay === current.review_day ? (
-          <p className="path-hint" role="alert">
-            We couldn’t create the calendar file. Try again or add a reminder for {anchorDayLabel(parseDayKey(current.review_day))} in your calendar.
-          </p>
-        ) : (
-          <p className="path-hint">Open the .ics file in your calendar. Only the review date and a general prompt are included.</p>
-        )}
-      </>}
+      <button type="button" className={underline} onClick={() => window.print()}>Print this page</button>
+      <p className="path-hint">Prints your direction and {reviewed ? "what you learned" : "plan, with room to write"}. Check-ins and past experiments are left out.</p>
+      <PortableCopy path={path} />
+      <p className="path-hint">On another device, open the planner and choose “Open a copy I saved”. Later changes won’t sync between copies.</p>
       <TextCopy path={path} guest={guest} />
-      <p className="path-hint">This text file includes all your experiments and personal notes. Keep it somewhere private.</p>
+      <p className="path-hint">Both files include all your experiments and personal notes. Keep them somewhere private.</p>
       <ShareLink path="/purpose" className={underline} />
       <p className="path-hint">This shares a link to a blank exercise. Your answers stay private.</p>
     </section>
@@ -97,13 +155,14 @@ interface Props {
   onReview: () => void;
   onEdit: () => void;
   onNext: (fresh: boolean) => void;
+  onLookAcross?: () => void;
   onKeep?: () => void;
   onRemove: () => void;
   saving: boolean;
 }
 
 export default function PlanView({
-  day, member, device, path, onCheckIn, onReview, onEdit, onNext, onKeep, onRemove, saving,
+  day, member, device, path, onCheckIn, onReview, onEdit, onNext, onLookAcross, onKeep, onRemove, saving,
 }: Props) {
   const current = path.experiments[path.experiments.length - 1];
   const { review, checkins } = current;
@@ -163,6 +222,21 @@ export default function PlanView({
             ) : <p role="status">This path has a later date than today. Check your device’s date before adding an entry.</p>}
           </section>
         )}
+        {!review && (
+          <div className="path-paper" aria-hidden="true">
+            <p>What I noticed</p><hr /><hr /><hr />
+            <p>What I’ll do next. Keep going, change something or set it aside.</p><hr />
+          </div>
+        )}
+        {onLookAcross && (
+          <section className="path-reminder">
+            <h2>Look for a thread</h2>
+            <p>You’ve finished a few experiments. See what you returned to, what gave you energy and what you wrote along the way.</p>
+            <div className="path-actions">
+              <button type="button" className={subtle} disabled={saving} onClick={onLookAcross}>Look across my experiments</button>
+            </div>
+          </section>
+        )}
         {!member && !device && (
           <section className="path-reminder">
             <h2>Keep this path?</h2>
@@ -178,21 +252,22 @@ export default function PlanView({
         {!member && device && (
           <section className="path-reminder">
             <h2>Want this on another device?</h2>
-            <p>Sign in or use a beta invitation. You’ll get to preview your browser copy and decide whether to save it to your account.</p>
+            <p>Save a copy and open it in the planner there. With a beta invitation you can keep your path in an account instead. You’ll preview this browser copy before anything is saved.</p>
             <div className="path-actions">
+              <PortableCopy path={path} />
               <Link className={underline} href="/login?from=purpose">Sign in</Link>
               <Link className={underline} href="/signup?from=purpose">Use an invitation</Link>
             </div>
           </section>
         )}
         {current.moment && (
-          <section className="path-origin">
+          <section className="path-private">
             <h2>The moment you started from</h2>
             <p className="path-writing">{current.moment}</p>
           </section>
         )}
         {(!!checkins.length || review) && (
-          <section>
+          <section className="path-private">
             <h2>{review ? "What you tried" : "Your check-ins"}</h2>
             {review && <p className="path-writing">{current.action}</p>}
             <Evidence experiment={current} onEdit={review || saving ? undefined : onCheckIn} />
@@ -207,11 +282,12 @@ export default function PlanView({
       </div>
       <aside className="path-margin">
         <div className="path-landscape" aria-hidden="true" />
-        <Takeaway path={path} current={current} guest={!member} />
+        {!review && <Reminders current={current} day={day} />}
+        <Takeaway path={path} guest={!member} reviewed={!!review} />
         {!member && (
           <section className="path-takeaway" aria-labelledby="guest-access">
-            <h2 id="guest-access">Want to save across devices?</h2>
-            <p className="path-hint">Request a beta invitation. You can keep using this exercise for free. Joining won’t save or send your plan.</p>
+            <h2 id="guest-access">Want one path on every device?</h2>
+            <p className="path-hint">Request a beta invitation to keep your path in an account. You can keep using this exercise for free. Joining won’t save or send your plan.</p>
             <p className="path-hint">
               Curious about future plans? You can{" "}
               <Link className={underline} href="/pricing" target="_blank" rel="noopener noreferrer">

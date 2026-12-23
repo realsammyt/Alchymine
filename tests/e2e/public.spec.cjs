@@ -5,7 +5,8 @@ const { readFile } = require("node:fs/promises");
 const guide = "/guides/career-change-experiment";
 const pages = [
   "/", "/purpose", "/guides", "/guides/finding-your-purpose", guide,
-  "/guides/creative-practice", "/about", "/pricing", "/privacy", "/blueprint-example",
+  "/guides/creative-practice", "/guides/after-a-big-change", "/guides/too-many-interests",
+  "/guides/help-without-burning-out", "/about", "/pricing", "/privacy", "/blueprint-example",
 ];
 const site = "https://alchymine.com";
 const privateText = "Synthetic notebook entry 340";
@@ -162,6 +163,63 @@ test("a shared guide becomes a private plan with an optional device copy", async
   await expect(page.getByText("Choose one value")).toBeVisible();
   expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain(privateText);
   expect(traffic.invitations).toEqual([]);
+});
+
+test("a guest reviews two experiments, finds a thread and carries the path to another browser", async ({ page, browser, baseURL }) => {
+  const button = name => page.getByRole("button", { name, exact: true });
+  const finish = async learning => {
+    await button("Check in").click();
+    await page.getByText("I tried it", { exact: true }).click();
+    await page.getByText("More energy", { exact: true }).click();
+    await button("Save check-in").click();
+    await button("Review experiment").click();
+    await page.getByLabel("What did you learn?").fill(learning);
+    await page.getByText("Keep going", { exact: true }).click();
+    await button("Finish review").click();
+  };
+  await page.goto("/purpose");
+  await page.getByText("Start from an example").click();
+  await accessibility(page);
+  await button("How can I help without wearing myself out?").click();
+  await button("Start my experiment").click();
+  await finish(privateText);
+  await expect(button("Look across my experiments")).toHaveCount(0);
+  await button("Plan another week").click();
+  await page.getByText("Bring someone in").click();
+  await expect(page.getByLabel("One action")).toHaveValue(/Invite someone to join me/);
+  await accessibility(page);
+  await button("Start my experiment").click();
+  await page.evaluate(() => { window.print = () => { window.printed = true; }; });
+  await button("Print this page").click();
+  expect(await page.evaluate(() => window.printed)).toBe(true);
+  // One sheet, with none of the controls or the invitation form.
+  await page.emulateMedia({ media: "print" });
+  await expect(page.getByText("What I noticed")).toBeVisible();
+  await expect(page.getByText("Take it with you")).toBeHidden();
+  const sheet = await page.pdf({ format: "A4" });
+  expect(sheet.toString("latin1").match(/\/Type\s*\/Page\b/g)).toHaveLength(1);
+  await page.emulateMedia({ media: null });
+  await finish("Company helped.");
+  await button("Look across my experiments").click();
+  await expect(page.getByText("Care in 2 of 2")).toBeVisible();
+  await accessibility(page);
+  await button("Back to my path").click();
+  const download = page.waitForEvent("download");
+  await button("Save a copy to open later").click();
+  const saved = await (await download).path();
+
+  const elsewhere = await browser.newContext({ baseURL, viewport: { width: 320, height: 800 } });
+  try {
+    await elsewhere.route("**/api/v1/**", route => route.fulfill({ contentType: "application/json", body: "null" }));
+    const other = await elsewhere.newPage();
+    await other.goto("/purpose");
+    await other.getByLabel("Open a copy I saved").setInputFiles(saved);
+    await expect(other.getByText("Company helped.")).toBeVisible();
+    await expect(other.getByRole("button", { name: "Keep in this browser" })).toBeVisible();
+    expect(await other.evaluate(() => JSON.stringify(localStorage))).not.toContain(privateText);
+  } finally {
+    await elsewhere.close();
+  }
 });
 
 test("a guide counts one guest article view and skips signed-in previews", async ({ page, traffic }) => {

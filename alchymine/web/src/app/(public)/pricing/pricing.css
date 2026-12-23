@@ -6,6 +6,13 @@
 .free-includes li { position: relative; padding: .5rem 0 .5rem 1.8rem; }
 .free-includes li::before { content: "✓"; color: var(--sea); position: absolute; left: 0; }
 .free-includes .public-link { min-height: 0; }
+.keep-options { padding-block: clamp(3rem,5vw,5rem); border-bottom: 1px solid var(--line); }
+.keep-options > p { margin-top: 1rem; }
+.keep-options dl { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 0 clamp(2rem,6vw,5rem); margin-top: 2rem; }
+.keep-options dl > div { border-top: 1px solid var(--line); padding-block: 1.4rem; }
+.keep-options dt { color: var(--sea); font-size: max(18px,1.2rem); margin-bottom: .4rem; }
+.keep-options dd { color: var(--quiet); line-height: 1.6; font-size: max(16px,1.05rem); }
+.keep-options .public-link { display: inline; min-height: 0; }
 .prices #plans { padding-top: clamp(3rem,5vw,5rem); }
 .prices #plans > p { margin-top: 1rem; }
 .prices fieldset { min-width: 0; margin-top: 2.2rem; }
@@ -34,7 +41,7 @@
 .access-questions summary::marker { color: var(--gold); }
 .access-questions details p { margin-bottom: 1.5rem; }
 @media (max-width: 820px) {
-  .free-offer, .offer-list, .offer-invite, .access-questions { grid-template-columns: minmax(0,1fr); }
+  .free-offer, .offer-list, .offer-invite, .access-questions, .keep-options dl { grid-template-columns: minmax(0,1fr); }
   .free-includes { padding-left: 1.25rem; }
   .offer-option { display: grid; grid-template-columns: 1fr auto; gap: .25rem 1rem; align-items: start; }
   .offer-price { font-size: 2.5rem; margin-top: 0; grid-column: 2; grid-row: 1 / 3; }

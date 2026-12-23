@@ -74,4 +74,70 @@ export const exercises: Record<Guide["starter"], Exercise> = {
     },
     review: "Look at what you made during the week. Which part would you willingly repeat? If the only thing that got in the way was finding the pencil, start there. If drawing felt like an obligation, try a different medium or let the experiment rest.",
   },
+  chapter: {
+    opening: "A role can end on a Friday. It takes longer to notice everything it was holding up. Before you decide who to be next, find out what you’re missing.",
+    steps: [
+      {
+        title: "List what the old days gave you",
+        body: "Write down the job, place or routine that ended. Underneath, list what an ordinary day in it gave you. A reason to get up at seven. Someone who asked about your weekend. A problem only you knew how to fix. Start a second list for the parts you’re glad to be rid of.",
+      },
+      {
+        title: "Pick one part to keep",
+        body: "Circle something from the first list that you’d want in any version of your life. Then ask what it was made of. If you miss the staff room, was it those people, being expected somewhere or ten minutes of talk? You may not need the old role to have that part.",
+      },
+      {
+        title: "Look for it somewhere new",
+        body: "Choose one small place to try this week. If you miss being the person with the answers, offer to show someone one thing. If you miss company at ten in the morning, take your coffee where other people take theirs. Once is enough to learn something.",
+      },
+    ],
+    example: {
+      title: "After thirty years of school bells",
+      body: "I don’t miss the marking. I miss the moment a child finally gets it. On Wednesday afternoon I’ll ask at the library whether anyone helps with homework there. If I can’t face going in, I’ll find the phone number and leave it by the kettle.",
+    },
+    review: "Did you miss the thing itself, or who you were when you did it? Some weeks are about getting through, and it’s fine to put this page away. If a loss is making it hard to eat, sleep or manage the day, please talk to someone you trust or a health professional. A writing exercise can’t replace that.",
+  },
+  choose: {
+    opening: "It’s easy to keep adding to a list of things you could do. Most of them never get a fair try. Give two the same small amount of time and see which one you go back to.",
+    steps: [
+      {
+        title: "Put two ideas in the running",
+        body: "Write down everything you’ve been meaning to start. Cross out anything you’d like to have done more than you’d like to do. Pick two from what’s left. Copy the others onto a separate page with today’s date, so you know they’re safe.",
+      },
+      {
+        title: "Give each one fifteen minutes",
+        body: "Use two different days. Keep the conditions close, such as the same time and the same table. Do a real piece of the thing. Reading about pottery tells you whether you like reading about pottery.",
+      },
+      {
+        title: "Notice which one follows you",
+        body: "Wait a few days before you compare them. Make a mark each time one comes to mind without being asked, and write down what you were thinking. Wanting to fix the handle on your cup counts for more than picturing a shelf full of them.",
+      },
+    ],
+    example: {
+      title: "Clay or a microphone",
+      body: "On Monday after dinner I’ll spend fifteen minutes shaping a cup from air-dry clay. On Wednesday I’ll record three minutes about my street and listen back. If I’m tired I’ll do five minutes instead. On Sunday I’ll count which one I thought about more.",
+    },
+    review: "Pick the one you’d do again next week, even if the result was poor. The other goes back on the dated page and can have another turn in a month. If neither came back to you, try two different ideas from the list.",
+  },
+  help: {
+    opening: "Wanting to help everyone can leave you too tired to help anyone. Start with one place you already go, a small offer and a clear end.",
+    steps: [
+      {
+        title: "Find a need you can see",
+        body: "Think of a stairwell, a group chat or a school gate. What does someone there keep having to deal with? Write it the way they’d say it. “Nobody tells new parents which door to use” is easier to help with than “the community needs support”.",
+      },
+      {
+        title: "Ask before you offer",
+        body: "Check with someone it affects. You could say, “I noticed this keeps happening. Would it help if I did one thing about it, or is something else more useful?” Leave room for a no. They may have tried your idea already.",
+      },
+      {
+        title: "Say where your part ends",
+        body: "Give the offer edges. One hour, one form, this Saturday. Say it out loud so nobody has to guess. If you’d resent being asked again next week, make the offer smaller.",
+      },
+    ],
+    example: {
+      title: "The letter on the second floor",
+      body: "My neighbour said the new recycling letter makes no sense. On Thursday after work I’ll ask if she’d like to go through it together for fifteen minutes. If she says no, I’ll leave it there. If Thursday gets away from me, I’ll send a short message.",
+    },
+    review: "What did they say was useful? How did you feel the next morning? If you’d do it again at the same size, you’ve found something you can keep up. If you’re worn out already, the most useful experiment this week might be a rest.",
+  },
 };

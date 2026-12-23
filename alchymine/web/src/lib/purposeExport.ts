@@ -2,9 +2,10 @@
  * Take-home copies of a purpose path, built entirely in the browser.
  *
  * `purposeText` is the person's whole journal as plain text, to save or
- * print. `reviewCalendar` is a calendar file for the look-back day that
- * carries nothing personal: the event says what to do, never what the
- * experiment was, so a synced or shared calendar leaks no reflection.
+ * print. `pathCopy` is the same path as a file the planner can reopen.
+ * The calendar files carry nothing personal: an event says what to do,
+ * never what the experiment was, so a synced or shared calendar leaks no
+ * reflection.
  */
 import type {
   PurposeCheckin,
@@ -114,6 +115,11 @@ export function purposeText(path: PurposePath): string {
   return `${[header, ...body].join("\n\n")}\n`;
 }
 
+/** A copy the planner can open again. It holds exactly what a save would. */
+export function pathCopy(path: PurposePath): string {
+  return JSON.stringify(path, null, 2);
+}
+
 /** RFC 5545 TEXT escaping (section 3.3.11). */
 function icsText(value: string): string {
   return value
@@ -147,6 +153,34 @@ function fold(line: string): string {
 const compactDay = ([y, m, d]: [number, number, number]) =>
   `${y}${String(m).padStart(2, "0")}${String(d).padStart(2, "0")}`;
 
+/** The UTC-stamped envelope both calendar files share. */
+function calendar(event: string[], now: Date): string {
+  const stamp = now
+    .toISOString()
+    .replace(/[-:]/g, "")
+    .replace(/\.\d{3}/, "");
+  // Opaque event ID (RFC 7986 §5.3). getRandomValues also works on local
+  // HTTP installations where randomUUID may be unavailable.
+  const uid = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+  const lines = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//Alchymine//Purpose Path//EN",
+    "CALSCALE:GREGORIAN",
+    "BEGIN:VEVENT",
+    `UID:${uid}`,
+    `DTSTAMP:${stamp}`,
+    "TRANSP:TRANSPARENT",
+    // Last, because an alarm has to follow every property of its event.
+    ...event,
+    "END:VEVENT",
+    "END:VCALENDAR",
+  ];
+  return `${lines.map(fold).join("\r\n")}\r\n`;
+}
+
 /**
  * An `.ics` file holding one all-day event on `reviewDay` (`YYYY-MM-DD`,
  * the person's local day), with no alarm and nothing personal in it.
@@ -170,34 +204,58 @@ export function reviewCalendar(
     next.getUTCMonth() + 1,
     next.getUTCDate(),
   ]);
-  const stamp = now
-    .toISOString()
-    .replace(/[-:]/g, "")
-    .replace(/\.\d{3}/, "");
-  // Opaque event ID (RFC 7986 §5.3). getRandomValues also works on local
-  // HTTP installations where randomUUID may be unavailable.
-  const uid = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
+  return calendar(
+    [
+      `DTSTART;VALUE=DATE:${compactDay(parts)}`,
+      `DTEND;VALUE=DATE:${end}`,
+      `SUMMARY:${icsText("Look back on your purpose experiment")}`,
+      `DESCRIPTION:${icsText(
+        "A few quiet minutes: what did you try, what did you notice, and " +
+          "would you like to keep, adjust or set aside this experiment?",
+      )}`,
+    ],
+    now,
+  );
+}
 
-  const lines = [
-    "BEGIN:VCALENDAR",
-    "VERSION:2.0",
-    "PRODID:-//Alchymine//Purpose Path//EN",
-    "CALSCALE:GREGORIAN",
-    "BEGIN:VEVENT",
-    `UID:${uid}`,
-    `DTSTAMP:${stamp}`,
-    `DTSTART;VALUE=DATE:${compactDay(parts)}`,
-    `DTEND;VALUE=DATE:${end}`,
-    `SUMMARY:${icsText("Look back on your purpose experiment")}`,
-    `DESCRIPTION:${icsText(
-      "A few quiet minutes: what did you try, what did you notice, and " +
-        "would you like to keep, adjust or set aside this experiment?",
-    )}`,
-    "TRANSP:TRANSPARENT",
-    "END:VEVENT",
-    "END:VCALENDAR",
-  ];
-  return `${lines.map(fold).join("\r\n")}\r\n`;
+/**
+ * A daily reminder at `time` (`HH:MM`) from `today` until the day before
+ * `reviewDay`. The time floats, so it follows the person's own clock when
+ * they travel. The text never mentions what the experiment is.
+ *
+ * Throws `RangeError` for an invalid time or a review that is not ahead.
+ */
+export function reminderCalendar(
+  today: string,
+  reviewDay: string,
+  time: string,
+  now: Date = new Date(),
+): string {
+  const from = dayParts(today);
+  const until = dayParts(reviewDay);
+  const clock = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(time);
+  const utc = ([y, m, d]: [number, number, number]) => Date.UTC(y, m - 1, d);
+  const days = from && until ? (utc(until) - utc(from)) / 86_400_000 : 0;
+  if (!from || !clock || days < 1 || Number.isNaN(now.getTime())) {
+    throw new RangeError("Not a valid reminder");
+  }
+  return calendar(
+    [
+      `DTSTART:${compactDay(from)}T${clock[1]}${clock[2]}00`,
+      "DURATION:PT15M",
+      // An experiment holds at most 90 check-ins.
+      `RRULE:FREQ=DAILY;COUNT=${Math.min(days, 90)}`,
+      `SUMMARY:${icsText("A few minutes for your experiment")}`,
+      `DESCRIPTION:${icsText(
+        "Try your action, or the smaller version. If today isn't the day, " +
+          "skip it. You can delete the whole series whenever you like.",
+      )}`,
+      "BEGIN:VALARM",
+      "ACTION:DISPLAY",
+      "TRIGGER:PT0M",
+      `DESCRIPTION:${icsText("A few minutes for your experiment")}`,
+      "END:VALARM",
+    ],
+    now,
+  );
 }

@@ -65,6 +65,14 @@ export function readDevicePath(raw: string): PurposePath | null {
   }
 }
 
+// Larger than a full path of 52 experiments in any script.
+const FILE_LIMIT = 16_000_000;
+
+/** A chosen file is as untrusted as a device copy and gets the same checks. */
+export async function readPathFile(file: File): Promise<PurposePath | null> {
+  return file.size > FILE_LIMIT ? null : readDevicePath(await file.text());
+}
+
 export function deviceCopy(): string | null {
   try {
     return localStorage.getItem(GUEST_PATH_KEY);

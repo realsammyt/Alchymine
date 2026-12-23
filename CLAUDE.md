@@ -137,6 +137,9 @@ skills/                    — Healing-swarm + per-pillar skill packs (loaded by
 
 ### Recent capabilities (keep this list current)
 
+- **Purpose Path** — free planner at `/purpose` with no account, six guides, check-ins, reviews and a
+  deterministic look across reviewed experiments (`web/src/lib/purposePatterns.ts`). Guests carry a
+  path between devices in a file. Purpose text never goes to an LLM, analytics or a URL.
 - **Chat coach** — SSE streaming backend, per-system context + chat history, starter prompts,
   scope enforcement, safety hardening, coach banner, and a global chat-bubble overlay.
 - **Healing UX** — YAML skills loader (multi-dir), spiral banner, interactive components,

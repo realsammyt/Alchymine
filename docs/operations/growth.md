@@ -16,8 +16,9 @@ The first question for Alchymine is whether someone can leave with an action wor
 | --- | --- | --- |
 | Arrive with a question | A worked example, steps that fit on paper and an editable starter in the planner | The public page renders, the example matches the title and the mobile action works |
 | Make a plan | A small action, a time, a fallback and a review day | Guest starts and new plan events, plus direct usability feedback |
-| Take it away | A text download, a generic calendar prompt or an optional browser copy | A real file opens and the calendar reveals no written answers |
+| Take it away | A one-page printout, a text download, a copy that opens on another device, generic calendar prompts or an optional browser copy | Each file opens, the copy restores the same path and the calendar reveals no written answers |
 | Come back | A check-in and the choice to continue, change or let go | Voluntary feedback after a week. No account is required for a browser copy |
+| Finish a second experiment | A look across their own answers for what repeats, then one sentence to carry into the next plan | A volunteer can say what they noticed. The page makes no claim about what it means |
 | Want continuity | An invitation request, then an explicit choice to copy a browser plan into an empty account | Current waitlist status and the share of new accounts with a saved path |
 | Consider paying | A fictional two-page example with space to try an idea, clear proposed prices and an optional expression of interest | First-choice interest and actual delivery cost. Only a future verified paid order can establish revenue |
 
@@ -83,7 +84,7 @@ During week four, show the free worksheet beside Sam’s fictional example. Have
 
 ## Discoverability that serves readers
 
-The ten public URLs are `/`, `/purpose`, `/guides`, its three exercises, `/about`, `/pricing`, `/blueprint-example` and `/privacy`. Check [the sitemap](https://alchymine.com/sitemap.xml) against the deployed routes. Check a shared guide with a channel query. Its canonical URL should point at the guide without the query. The preview should show the intended title and the 1200 × 630 image. Account, login, report and admin pages stay out of the sitemap. Their protection comes from access controls.
+The thirteen public URLs are `/`, `/purpose`, `/guides`, its six exercises, `/about`, `/pricing`, `/blueprint-example` and `/privacy`. Check [the sitemap](https://alchymine.com/sitemap.xml) against the deployed routes. Check a shared guide with a channel query. Its canonical URL should point at the guide without the query. The preview should show the intended title and the 1200 × 630 image. Account, login, report and admin pages stay out of the sitemap. Their protection comes from access controls.
 
 After deployment the verified site owner can submit the sitemap in Search Console and inspect one URL from each page type. A sitemap helps discovery but cannot promise indexing or rank. See [Google's sitemap guide](https://developers.google.com/search/docs/crawling-indexing/sitemaps/build-sitemap) and [canonical URL guidance](https://developers.google.com/search/docs/crawling-indexing/consolidate-duplicate-urls).
 
@@ -97,8 +98,8 @@ Each month compare search queries and impressions for the same pages and time sp
 | --- | --- | --- |
 | `landing_view`, `guide_view`, `pricing_view` | A guest saw the home page, a guide article or the pricing page. Only articles contribute to guide views | Reloads and repeat visits can count again. There is no page-view event for the planner, guide index or Blueprint example |
 | `purpose_start` | A guest progressed from the first step or opened an editable guide example | An example can start before the person edits anything |
-| `plan_created` | A guest made a first plan | This can include an ephemeral plan that was never saved |
-| `plan_download` | A guest initiated a text export | Excludes the worksheets and calendar. The browser can't prove anyone read the file |
+| `plan_created` | A guest made a first plan | This can include an ephemeral plan that was never saved. Opening a saved copy doesn’t count |
+| `plan_download` | A guest initiated a text export | Excludes the worksheets, printouts, calendar files and copies saved to open later. The browser can't prove anyone read the file |
 | `link_shared` | The browser's share or clipboard operation succeeded | Excludes manual copying and cannot confirm receipt |
 | `waitlist_submit` | The form got a successful response, even for an existing email | A repeated submission can count again. A 200 never confirms list membership |
 | Invitation requests | Remaining waitlist entries first created during the window, with current status and original interest | A removal changes the totals. A later interest choice does not rewrite the first. Registered can reflect any accepted invitation |
