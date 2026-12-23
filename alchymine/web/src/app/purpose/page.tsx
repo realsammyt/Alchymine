@@ -12,12 +12,12 @@ import type { PurposeExperiment, PurposePath } from "@/lib/purpose";
 import { usePurposePath } from "@/components/purpose/usePurposePath";
 import ExperimentBuilder from "@/components/purpose/ExperimentBuilder";
 import { PageTitle, PathHeader, Problem, primary, subtle, underline } from "@/components/purpose/PurposeUi";
-import PlanView, { BackupCopy, OpenCopy, TextCopy } from "@/components/purpose/PlanView";
+import PlanView, { BackupCopy, OpenCopy, PortableCopy, TextCopy } from "@/components/purpose/PlanView";
 import Patterns from "@/components/purpose/Patterns";
 import { CheckIn, Review } from "@/components/purpose/Reflection";
 import "./purpose.css";
 
-type View = "plan" | "across" | "fresh" | "next" | "idea" | "edit" | "entry" | "review" | "remove" | "remove-device" | "import";
+type View = "plan" | "across" | "fresh" | "next" | "idea" | "edit" | "entry" | "review" | "remove" | "remove-device" | "import" | "replace";
 
 function Workspace({ userId }: { userId: string | null }) {
   const { status, path, raw, openDevice, startSeparate, sessionOnly, removeBrowserCopy, commit, saving, problem, conflict, clearProblem, attempted } = usePurposePath(userId);
@@ -102,10 +102,10 @@ function Workspace({ userId }: { userId: string | null }) {
   async function openFile(file: File) {
     const copy = await readPathFile(file);
     if (!copy) return false;
-    if (member) {
+    if (member || path) {
       setImporting(copy);
       setFromFile(true);
-      show("import");
+      show(member ? "import" : "replace");
       return true;
     }
     if (!await commit(copy)) return false;
@@ -217,6 +217,23 @@ function Workspace({ userId }: { userId: string | null }) {
     </div>
   );
 
+  if (path && importing && view === "replace") return (
+    <div className="path-center path-stack">
+      <PageTitle>Replace the path that’s open?</PageTitle>
+      <p>The file’s latest direction is:</p>
+      <blockquote className="path-direction">{importing.experiments.at(-1)?.direction}</blockquote>
+      <p>Opening it will permanently replace the path {device ? "saved in this browser" : "on this page"}, including its check-ins and past experiments. The two can’t be combined. Save a copy of the current one first if you might want it.</p>
+      <PortableCopy path={path} />
+      {feedback}
+      <div className="path-actions">
+        <button type="button" className={primary} disabled={saving} onClick={() => show("plan")}>Cancel</button>
+        <button type="button" className={subtle} disabled={saving || conflict} onClick={async () => {
+          if (await commit(importing)) show("plan", "Your copy is open. The file hasn’t changed.");
+        }}>Replace my path</button>
+      </div>
+    </div>
+  );
+
   if (current && (view === "entry" || view === "review")) return (
     <div className="path-center">
       {view === "entry" ? <CheckIn {...shared} day={entryDay} experiment={current} />
@@ -262,6 +279,7 @@ function Workspace({ userId }: { userId: string | null }) {
             onReview={() => show("review")}
             onEdit={() => show("edit")}
             onNext={(fresh) => { setSeed(undefined); show(fresh ? "fresh" : "next"); }}
+            onOpen={openFile}
             onLookAcross={patterns ? () => show("across") : undefined}
             onRemove={() => show("remove")}
             onKeep={sessionOnly ? undefined : async () => {

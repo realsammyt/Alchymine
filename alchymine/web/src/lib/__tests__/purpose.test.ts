@@ -82,8 +82,8 @@ describe("starting points and ways to carry on", () => {
 });
 
 describe("looking across experiments", () => {
-  const entry = (energy: PurposeCheckin["energy"], outcome: PurposeCheckin["outcome"] = "tried"): PurposeCheckin =>
-    ({ day, outcome, energy, note: "" });
+  const entry = (energy: PurposeCheckin["energy"], date: number, outcome: PurposeCheckin["outcome"] = "tried"): PurposeCheckin =>
+    ({ day: "2028-03-0" + date, outcome, energy, note: "" });
   const done = (patch: Partial<PurposeExperiment>, decision: PurposeReview["decision"] = "keep"): PurposeExperiment =>
     ({ ...item, review: { day, decision, learning: "Lesson from " + (patch.action ?? "it") }, ...patch });
 
@@ -107,12 +107,21 @@ describe("looking across experiments", () => {
 
   it("names an action only when more days added energy than took it", () => {
     const result = purposePatterns({ experiments: [
-      done({ action: "mixed", checkins: [entry("more"), entry("less")] }),
-      done({ action: "once", checkins: [entry("more"), entry(null, "blocked")] }),
-      done({ action: "often", checkins: [entry("more"), entry("more", "smaller"), entry("less")] }),
+      done({ action: "mixed", checkins: [entry("more", 1), entry("less", 2)] }),
+      done({ action: "once", checkins: [entry("more", 3), entry(null, 4, "blocked")] }),
+      done({ action: "often", checkins: [entry("more", 5), entry("more", 6, "smaller"), entry("less", 7)] }),
     ] })!;
     expect(result.energy).toEqual([{ action: "often", days: 2 }, { action: "once", days: 1 }]);
     expect(result.days).toEqual({ tried: 6, smaller: 1, blocked: 1 });
+  });
+
+  it("adds up an action carried into another week and counts each date once", () => {
+    const result = purposePatterns({ experiments: [
+      done({ action: "Draw", checkins: [entry("more", 1), entry("more", 2)] }),
+      done({ action: "draw ", checkins: [entry("more", 2), entry("more", 3)] }),
+    ] })!;
+    expect(result.energy).toEqual([{ action: "draw ", days: 3 }]);
+    expect(result.days.tried).toBe(3);
   });
 
   it("starts from the last experiment someone kept, or the latest if none were", () => {

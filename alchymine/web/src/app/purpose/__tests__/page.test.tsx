@@ -470,6 +470,39 @@ it("carries a guest path to another device in a file, without saving or sending 
   expect(savePurpose).not.toHaveBeenCalled();
 });
 
+it("replaces an older path on this device only after someone confirms", async () => {
+  localStorage.setItem(GUEST_PATH_KEY, raw);
+  render(<PurposePage />);
+  click("Open my path");
+  choose(saveFile(JSON.stringify(twoDone)));
+  await screen.findByText("Replace the path that’s open?");
+  expect(screen.getByText("A later direction.")).toBeVisible();
+  expect(localStorage.getItem(GUEST_PATH_KEY)).toBe(raw);
+  click("Cancel");
+  expect(screen.getByText(experiment.moment)).toBeVisible();
+  choose(saveFile(JSON.stringify(twoDone)));
+  await screen.findByText("Replace the path that’s open?");
+  click("Save a copy to open later");
+  expect(JSON.parse(jest.mocked(download).mock.lastCall![2] as string)).toEqual(path);
+  click("Replace my path");
+  await screen.findByText("Not alone.");
+  expect(JSON.parse(localStorage.getItem(GUEST_PATH_KEY)!)).toEqual(twoDone);
+  expect(savePurpose).not.toHaveBeenCalled();
+});
+
+it("never replaces a path that changed in another tab", async () => {
+  localStorage.setItem(GUEST_PATH_KEY, raw);
+  render(<PurposePage />);
+  click("Open my path");
+  choose(saveFile(JSON.stringify(twoDone)));
+  await screen.findByText("Replace the path that’s open?");
+  const newer = raw.replace(experiment.moment, "newer guest copy");
+  localStorage.setItem(GUEST_PATH_KEY, newer);
+  click("Replace my path");
+  expect(await screen.findByRole("alert")).toHaveTextContent(/newer copy/);
+  expect(localStorage.getItem(GUEST_PATH_KEY)).toBe(newer);
+});
+
 it("previews a member's file before copying it and leaves a separate browser copy alone", async () => {
   mockMember = "a";
   jest.mocked(getPurpose).mockResolvedValue(empty);
@@ -491,11 +524,11 @@ it("adds a daily reminder that never names the plan", async () => {
   render(<PurposePage />);
   chooseStarter();
   click("Start my experiment");
-  fireEvent.change(await screen.findByLabelText("A daily nudge until then"), { target: { value: "07:45" } });
+  fireEvent.change(await screen.findByLabelText("A daily nudge until then"), { target: { value: "23:59" } });
   click("Add daily reminder");
   const [name, , text] = jest.mocked(download).mock.lastCall!;
   expect(name).toBe("daily-reminder.ics");
-  expect(text).toContain("T074500");
+  expect(text).toContain("T235900");
   expect(text).toContain("COUNT=7");
   expect(text).not.toContain(experiment.action);
 });

@@ -1,4 +1,4 @@
-import type { PurposeExperiment, PurposePath, PurposeReview } from "./purpose";
+import type { PurposeCheckin, PurposeExperiment, PurposePath, PurposeReview } from "./purpose";
 
 const kinds = ["value", "strength", "audience"] as const;
 
@@ -13,7 +13,7 @@ export interface PurposePatterns {
 }
 
 /**
- * Counts of a person's own answers across the experiments they reviewed.
+ * Counts of the answers saved in the experiments a person reviewed.
  * Free text is only ever quoted back. Nothing here interprets it.
  * Null until there are two to compare.
  */
@@ -32,21 +32,33 @@ export function purposePatterns({ experiments }: PurposePath): PurposePatterns |
       .sort((a, b) => b.count - a.count).map((item) => ({ kind, ...item }));
   });
 
-  const energy = done.map(({ action, checkins }) => {
-    const rated = (level: string) => checkins.filter((c) => c.energy === level).length;
-    return { action, days: rated("more"), less: rated("less") };
-  }).filter(({ days, less }) => days > less)
+  // Two experiments can share a date, so count dates and not check-ins.
+  const daysOf = (items: PurposeExperiment[], test: (c: PurposeCheckin) => boolean) =>
+    new Set(items.flatMap((item) => item.checkins).filter(test).map((c) => c.day)).size;
+
+  // An action carried into another week is one action.
+  const byAction = new Map<string, PurposeExperiment[]>();
+  for (const item of done) {
+    const key = item.action.trim().toLowerCase();
+    byAction.set(key, [...(byAction.get(key) ?? []), item]);
+  }
+  const energy = [...byAction.values()].map((items) => ({
+    action: items.at(-1)!.action,
+    days: daysOf(items, (c) => c.energy === "more"),
+    less: daysOf(items, (c) => c.energy === "less"),
+  })).filter(({ days, less }) => days > less)
     .sort((a, b) => b.days - a.days).slice(0, 3)
     .map(({ action, days }) => ({ action, days }));
 
-  const checkins = done.flatMap((item) => item.checkins);
-  const count = (outcome: string) => checkins.filter((c) => c.outcome === outcome).length;
-  const smaller = count("smaller");
   return {
     reviewed: done.length,
     repeated,
     energy,
-    days: { tried: count("tried") + smaller, smaller, blocked: count("blocked") },
+    days: {
+      tried: daysOf(done, (c) => c.outcome !== "blocked"),
+      smaller: daysOf(done, (c) => c.outcome === "smaller"),
+      blocked: daysOf(done, (c) => c.outcome === "blocked"),
+    },
     lessons: done.map((item) => item.review!),
     base: done.findLast((item) => item.review!.decision === "keep") ?? done.at(-1)!,
   };

@@ -37,7 +37,7 @@ export function TextCopy({ path, label = "Download plan and notes", guest = fals
 }
 
 /** Save the path as a file the planner can open again on any device. */
-function PortableCopy({ path }: { path: PurposePath }) {
+export function PortableCopy({ path }: { path: PurposePath }) {
   return (
     <button type="button" className={underline}
       onClick={() => download("my-purpose-path.json", "application/json", pathCopy(path))}>
@@ -72,15 +72,15 @@ export function OpenCopy({ onOpen }: { onOpen: (file: File) => Promise<boolean> 
 }
 
 function Reminders({ current, day }: { current: PurposeExperiment; day: string }) {
-  const [failedDay, setFailedDay] = useState<string | null>(null);
+  const [failed, setFailed] = useState<{ day: string; daily: boolean } | null>(null);
   const [time, setTime] = useState("");
 
   function add(name: string, build: () => string) {
     try {
       download(name, "text/calendar;charset=utf-8", build());
-      setFailedDay(null);
+      setFailed(null);
     } catch {
-      setFailedDay(current.review_day);
+      setFailed({ day: current.review_day, daily: name !== "review.ics" });
     }
   }
 
@@ -102,9 +102,11 @@ function Reminders({ current, day }: { current: PurposeExperiment; day: string }
           <button type="submit" className={subtle}>Add daily reminder</button>
         </form>
       )}
-      {failedDay === current.review_day ? (
+      {failed?.day === current.review_day ? (
         <p className="path-hint" role="alert">
-          We couldn’t create the calendar file. Try again or add a reminder for {anchorDayLabel(parseDayKey(current.review_day))} in your calendar.
+          {failed.daily
+            ? "We couldn’t fit a nudge at that time before your review. Try a later time or set a daily alarm on your phone."
+            : "We couldn’t create the calendar file. Try again or add a reminder for " + anchorDayLabel(parseDayKey(current.review_day)) + " in your calendar."}
         </p>
       ) : (
         <p className="path-hint">Open the .ics file in your calendar. It holds the date or time and a general prompt. Your plan stays out of it.</p>
@@ -113,7 +115,7 @@ function Reminders({ current, day }: { current: PurposeExperiment; day: string }
   );
 }
 
-function Takeaway({ path, guest, reviewed }: { path: PurposePath; guest: boolean; reviewed: boolean }) {
+function Takeaway({ path, guest, reviewed, onOpen }: { path: PurposePath; guest: boolean; reviewed: boolean; onOpen: (file: File) => Promise<boolean> }) {
   return (
     <section className="path-takeaway" aria-labelledby="takeaway-title">
       <h2 id="takeaway-title">Take it with you</h2>
@@ -121,6 +123,7 @@ function Takeaway({ path, guest, reviewed }: { path: PurposePath; guest: boolean
       <p className="path-hint">Prints your direction and {reviewed ? "what you learned" : "plan, with room to write"}. Check-ins and past experiments are left out.</p>
       <PortableCopy path={path} />
       <p className="path-hint">On another device, open the planner and choose “Open a copy I saved”. Later changes won’t sync between copies.</p>
+      {guest && <OpenCopy onOpen={onOpen} />}
       <TextCopy path={path} guest={guest} />
       <p className="path-hint">Both files include all your experiments and personal notes. Keep them somewhere private.</p>
       <ShareLink path="/purpose" className={underline} />
@@ -156,13 +159,14 @@ interface Props {
   onEdit: () => void;
   onNext: (fresh: boolean) => void;
   onLookAcross?: () => void;
+  onOpen: (file: File) => Promise<boolean>;
   onKeep?: () => void;
   onRemove: () => void;
   saving: boolean;
 }
 
 export default function PlanView({
-  day, member, device, path, onCheckIn, onReview, onEdit, onNext, onLookAcross, onKeep, onRemove, saving,
+  day, member, device, path, onCheckIn, onReview, onEdit, onNext, onLookAcross, onOpen, onKeep, onRemove, saving,
 }: Props) {
   const current = path.experiments[path.experiments.length - 1];
   const { review, checkins } = current;
@@ -283,7 +287,7 @@ export default function PlanView({
       <aside className="path-margin">
         <div className="path-landscape" aria-hidden="true" />
         {!review && <Reminders current={current} day={day} />}
-        <Takeaway path={path} guest={!member} reviewed={!!review} />
+        <Takeaway path={path} guest={!member} reviewed={!!review} onOpen={onOpen} />
         {!member && (
           <section className="path-takeaway" aria-labelledby="guest-access">
             <h2 id="guest-access">Want one path on every device?</h2>

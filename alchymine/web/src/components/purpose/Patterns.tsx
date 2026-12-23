@@ -25,7 +25,7 @@ export default function Patterns({ patterns, onPlan, onBack }: Props) {
     <div className="path-center path-stack">
       <PageTitle>What keeps coming back?</PageTitle>
       <p className="path-lede">
-        Here are your {reviewed} reviewed experiments side by side. These are counts of your own answers. A handful of weeks can’t define you, so trust your reading over the totals.
+        Here are your {reviewed} reviewed experiments side by side. These are counts from your saved plans, including any choices an example filled in. A handful of weeks can’t define you, so trust your reading over the totals.
       </p>
       <section>
         <h2>What you returned to</h2>

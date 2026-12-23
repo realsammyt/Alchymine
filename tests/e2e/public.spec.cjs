@@ -167,11 +167,14 @@ test("a shared guide becomes a private plan with an optional device copy", async
 
 test("a guest reviews two experiments, finds a thread and carries the path to another browser", async ({ page, browser, baseURL }) => {
   const button = name => page.getByRole("button", { name, exact: true });
-  const finish = async learning => {
+  const checkIn = async note => {
     await button("Check in").click();
     await page.getByText("I tried it", { exact: true }).click();
     await page.getByText("More energy", { exact: true }).click();
+    await page.getByLabel("What did you notice?").fill(note);
     await button("Save check-in").click();
+  };
+  const finish = async learning => {
     await button("Review experiment").click();
     await page.getByLabel("What did you learn?").fill(learning);
     await page.getByText("Keep going", { exact: true }).click();
@@ -182,6 +185,7 @@ test("a guest reviews two experiments, finds a thread and carries the path to an
   await accessibility(page);
   await button("How can I help without wearing myself out?").click();
   await button("Start my experiment").click();
+  await checkIn("First note.");
   await finish(privateText);
   await expect(button("Look across my experiments")).toHaveCount(0);
   await button("Plan another week").click();
@@ -189,6 +193,9 @@ test("a guest reviews two experiments, finds a thread and carries the path to an
   await expect(page.getByLabel("One action")).toHaveValue(/Invite someone to join me/);
   await accessibility(page);
   await button("Start my experiment").click();
+  await checkIn("Private check-in note.");
+  const unprinted = [page.getByText("Private check-in note."), page.getByRole("heading", { name: "Past experiments" })];
+  for (const item of unprinted) await expect(item).toBeVisible();
   await page.evaluate(() => { window.print = () => { window.printed = true; }; });
   await button("Print this page").click();
   expect(await page.evaluate(() => window.printed)).toBe(true);
@@ -196,6 +203,7 @@ test("a guest reviews two experiments, finds a thread and carries the path to an
   await page.emulateMedia({ media: "print" });
   await expect(page.getByText("What I noticed")).toBeVisible();
   await expect(page.getByText("Take it with you")).toBeHidden();
+  for (const item of unprinted) await expect(item).toBeHidden();
   const sheet = await page.pdf({ format: "A4" });
   expect(sheet.toString("latin1").match(/\/Type\s*\/Page\b/g)).toHaveLength(1);
   await page.emulateMedia({ media: null });
@@ -217,6 +225,13 @@ test("a guest reviews two experiments, finds a thread and carries the path to an
     await expect(other.getByText("Company helped.")).toBeVisible();
     await expect(other.getByRole("button", { name: "Keep in this browser" })).toBeVisible();
     expect(await other.evaluate(() => JSON.stringify(localStorage))).not.toContain(privateText);
+    // Bringing a copy back to a device with a path asks before replacing it.
+    await other.getByRole("button", { name: "Keep in this browser" }).click();
+    await other.getByLabel("Open a copy I saved").setInputFiles(saved);
+    await expect(other.getByRole("heading", { level: 1 })).toBeFocused();
+    await accessibility(other);
+    await other.getByRole("button", { name: "Replace my path" }).click();
+    await expect(other.getByText("Your copy is open.")).toBeVisible();
   } finally {
     await elsewhere.close();
   }
