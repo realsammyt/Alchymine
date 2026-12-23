@@ -1,9 +1,16 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { usePathname } from "next/navigation";
-import ChatBubble from "@/components/chat/ChatBubble";
-import FeedbackButton from "./FeedbackButton";
 import { isStandalonePage } from "@/lib/pageLayout";
+
+// These sit in the root layout, where a failed download would otherwise take
+// the whole page down. Without them the page still works.
+const optional = (load: () => Promise<{ default: () => React.ReactNode }>) =>
+  dynamic(() => load().catch(() => ({ default: () => null })), { ssr: false });
+
+const ChatBubble = optional(() => import("@/components/chat/ChatBubble"));
+const FeedbackButton = optional(() => import("./FeedbackButton"));
 
 export default function SiteExtras() {
   const pathname = usePathname();
