@@ -5,8 +5,8 @@ import { publicMetadata, worksheets } from "@/lib/publicSite";
 
 export const metadata = publicMetadata(
   "/guides",
-  "Free guides to purpose, work and creativity",
-  "Try a short exercise on paper or open an editable plan. Find a direction, test a career idea or make a little more time to create.",
+  "Free field guides to purpose, work and change",
+  "Six short exercises to try on paper or in the free planner: finding direction, changing work, creating, new chapters, choosing and helping.",
 );
 
 export default function GuidesPage() {

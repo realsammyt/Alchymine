@@ -97,6 +97,16 @@ test("only public content appears in the sitemap, with clean canonicals in serve
     expect(html.includes('property="og:image" content="' + site + '/share.png"'), path).toBe(true);
     expect(html.includes('name="robots" content="index, follow"'), path).toBe(true);
     expect(/<h1\b/.test(html), path).toBe(true);
+    if (path.startsWith("/guides/")) {
+      const ldMatch = html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
+      expect(ldMatch, path + " JSON-LD").toBeTruthy();
+      const ld = JSON.parse(ldMatch[1]);
+      const article = ld["@graph"]?.find(node => node["@type"] === "Article");
+      const crumbs = ld["@graph"]?.find(node => node["@type"] === "BreadcrumbList");
+      expect(article?.url, path).toBe(site + path);
+      expect(article?.image, path).toBe(site + "/share.png");
+      expect(crumbs?.itemListElement?.at(-1)?.item, path).toBe(site + path);
+    }
   }
   for (const path of ["/signup", "/login", "/dashboard", "/admin/growth", "/journey"]) {
     const html = await (await request.get(path)).text();
