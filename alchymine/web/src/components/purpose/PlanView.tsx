@@ -123,9 +123,12 @@ function Takeaway({ path, guest, reviewed, onOpen }: { path: PurposePath; guest:
       <p className="path-hint">Prints your direction and {reviewed ? "what you learned" : "plan, with room to write"}. Check-ins and past experiments are left out.</p>
       <PortableCopy path={path} />
       <p className="path-hint">On another device, open the planner and choose “Open a copy I saved”. Later changes won’t sync between copies.</p>
-      {guest && <OpenCopy onOpen={onOpen} />}
       <TextCopy path={path} guest={guest} />
       <p className="path-hint">Both files include all your experiments and personal notes. Keep them somewhere private.</p>
+      {guest && <>
+        <OpenCopy onOpen={onOpen} />
+        <p className="path-hint">Reads the “my-purpose-path.json” file on this device. Nothing is uploaded.</p>
+      </>}
       <ShareLink path="/purpose" className={underline} />
       <p className="path-hint">This shares a link to a blank exercise. Your answers stay private.</p>
     </section>
