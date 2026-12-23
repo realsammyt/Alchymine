@@ -93,7 +93,7 @@ function Reminders({ current, day }: { current: PurposeExperiment; day: string }
       {day < current.review_day && (
         <form className="path-remind" onSubmit={(event) => {
           event.preventDefault();
-          add("daily-reminder.ics", () => reminderCalendar(day, current.review_day, time));
+          add("daily-reminder.ics", () => reminderCalendar(current.review_day, time));
         }}>
           <div className="path-field">
             <label htmlFor="remind-at">A daily nudge until then</label>

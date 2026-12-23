@@ -36,7 +36,7 @@ export default function AboutPage() {
         <p>Suppose you stayed after a meeting to walk a new colleague through a tricky task. You liked helping. Was it the teaching, the one-to-one conversation or solving the puzzle together?</p>
         <p>Pick one explanation to test. If you’re curious about teaching, make a three-step guide after lunch. Ask someone to use it. Later, write down which part you’d enjoy doing again.</p>
         <p>The planner suggests an action from your choices using fixed rules. You can change every suggestion, set a smaller backup step and choose when to review. On review day you can keep the idea, adjust it or let it go.</p>
-        <p>One good week won’t tell you your purpose. After two reviews, you can look across your experiments to see what you returned to and what gave you energy. The page counts and quotes your own answers. You decide what they add up to, write it as one sentence and plan the next step from there.</p>
+        <p>One good week won’t tell you your purpose. After two reviews, you can look across your experiments to see what you returned to and what gave you energy. The page counts the choices in your saved plans, including any an example filled in, and quotes what you wrote. You decide what they add up to, write it as one sentence and plan the next step from there.</p>
         <Link className="public-link" href="/guides/career-change-experiment">Walk through the career example</Link>
       </section>
       <section id="five-systems">

@@ -219,14 +219,14 @@ export function reviewCalendar(
 }
 
 /**
- * A daily reminder at `time` (`HH:MM`) from `today` until the day before
- * `reviewDay`. It starts tomorrow if that time has already passed. The time floats, so it follows the person's own clock when
- * they travel. The text never mentions what the experiment is.
+ * A daily reminder at `time` (`HH:MM`) from the next time that comes round
+ * until the day before `reviewDay`. The time floats, so it follows the
+ * person's own clock when they travel. The text never says what the
+ * experiment is.
  *
  * Throws `RangeError` for an invalid time or when none fit before the review.
  */
 export function reminderCalendar(
-  today: string,
   reviewDay: string,
   time: string,
   now: Date = new Date(),
@@ -234,9 +234,9 @@ export function reminderCalendar(
   const until = dayParts(reviewDay);
   const clock = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(time);
   const utc = ([y, m, d]: [number, number, number]) => Date.UTC(y, m - 1, d);
-  const passed = clock && today === localDayKey(now)
+  const passed = clock
     && Number(clock[1]) * 60 + Number(clock[2]) < now.getHours() * 60 + now.getMinutes();
-  const from = dayParts(passed ? localDayKey(dayKeyMinus(today, -1)) : today);
+  const from = dayParts(localDayKey(dayKeyMinus(localDayKey(now), passed ? -1 : 0)));
   const days = from && until ? (utc(until) - utc(from)) / 86_400_000 : 0;
   if (!from || !clock || days < 1 || Number.isNaN(now.getTime())) {
     throw new RangeError("Not a valid reminder");
