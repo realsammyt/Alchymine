@@ -6,7 +6,7 @@
 
 If you're wondering whether teaching suits you, try explaining one skill to a friend this week. What would you look for afterward? Did you enjoy the preparation, the conversation, or neither? Alchymine helps you choose a manageable action, record what happened and decide what to keep, change or let go.
 
-- Open `/purpose` without an account. Start with a question or one of the [guided examples](alchymine/web/src/app/(public)/guides). Download your plan or a calendar reminder. You choose whether to keep a copy in this browser.
+- Open `/purpose` without an account. Start with a question or one of the [guided examples](alchymine/web/src/app/(public)/guides). Finish two experiments and you can look across them for what keeps coming back. Print your plan, add calendar reminders or save a copy that opens on another device. You choose whether to keep a copy in this browser.
 - Invited members can save a private plan across devices. Try the short assessment without providing a name or birth details. Bring one idea into your plan without sending your answers to the planner.
 - Explore five perspectives on your experiment through personal patterns, wellbeing, money, creative practice and alternative interpretations. Symbolic traditions are offered for reflection. You're free to skip them.
 - Try the [printable worksheet](alchymine/web/public/purpose-worksheet.pdf) offline. The [Blueprint example](alchymine/web/src/app/(public)/blueprint-example) is a fictional demonstration of a proposed offer. There is no public checkout.

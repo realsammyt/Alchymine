@@ -32,6 +32,12 @@ const starters: Record<Guide["starter"], string> = {
   work: "Curious about a different career? Try 15 minutes of one real task from the job. Which part would you choose to do again?",
   create:
     "Want to make art again? After your next coffee, sketch one object for five minutes. On a busy day, draw just its outline.",
+  chapter:
+    "When a job or a role ends, what do you actually miss? List what an ordinary day gave you and circle the one part you’d want back.",
+  choose:
+    "Too many ideas and no idea which to start? Give two of them the same 15 minutes this week. Which one do you catch yourself thinking about?",
+  help:
+    "Want to help without wearing yourself out? Ask one person what keeps getting in their way. Offer one small thing with a clear end.",
 };
 
 function channelDraft(guide: Guide, channel: Distribution, url: string) {

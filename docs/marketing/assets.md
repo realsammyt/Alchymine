@@ -1,10 +1,10 @@
 # Alchymine launch artwork
 
-[The hero illustration](../../alchymine/web/public/purpose-path.webp) is an original 1774 × 887 WebP. Built-in OpenAI image generation (`image_gen`), text to image, opaque background, no input image. The site adds the text and the planning symbol separately. The [social card](../../alchymine/web/public/share.png) is a 1200 × 630 PNG composed from that illustration and the site's bundled Cormorant Garamond fonts.
+[The hero illustration](../../alchymine/web/public/purpose-path.webp) is an original 1774 × 887 WebP. Built-in OpenAI image generation (`image_gen`), text to image, opaque background, no input image. The site adds the text and the planning symbol separately. The [social card](../../alchymine/web/public/share.png) is a 1200 × 630 PNG composed from that illustration and the site's bundled Cormorant Garamond fonts. Both public files are compressed copies. The full-quality versions are in git at `6654f10`.
 
 ## Reproduce the share card
 
-From `tests/e2e`, install the locked dependencies with `npm ci --ignore-scripts` and the bundled Chromium shell with `npm run install-browser`. Run `node build-social.cjs`. The [offline builder](../../tests/e2e/build-social.cjs) also accepts an output PNG path for comparing a candidate before replacing the public card. Check the crop and legibility, then keep the Open Graph description and the growth dashboard's alt text in sync.
+From `tests/e2e`, install the locked dependencies with `npm ci --ignore-scripts` and the bundled Chromium shell with `npm run install-browser`. Run `node build-social.cjs`. The [offline builder](../../tests/e2e/build-social.cjs) also accepts an output PNG path for comparing a candidate before replacing the public card. The builder reads the public illustration, so first restore the full-quality one with `git restore --source 6654f10 -- alchymine/web/public/purpose-path.webp`. Afterwards run `git restore alchymine/web/public/purpose-path.webp` to put the compressed copy back, and reduce the 1.2 MB card to a 256-color PNG before publishing it. Check the crop and legibility, then keep the Open Graph description and the growth dashboard's alt text in sync.
 
 ## Print worksheets
 

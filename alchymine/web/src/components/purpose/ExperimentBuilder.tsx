@@ -4,7 +4,8 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "rea
 import { countPublicEvent } from "@/lib/publicMetrics";
 import { dayKeyMinus, dayLabel, localDayKey, parseDayKey } from "@/lib/localDay";
 import type { PurposeExperiment } from "@/lib/purpose";
-import { audiences, cues, guideExperiment, ideasFor, newExperiment, noticingExperiment, reviseClues, strengths, values } from "@/lib/purposeIdeas";
+import { guides } from "@/lib/guides";
+import { audiences, continuations, continuePlan, cues, guideExperiment, ideasFor, newExperiment, noticingExperiment, reviseClues, strengths, values, type Continuation } from "@/lib/purposeIdeas";
 import { Choices, Field, PageTitle, primary, subtle, underline } from "./PurposeUi";
 
 const steps = ["What matters", "Direction", "Experiment"];
@@ -20,6 +21,7 @@ interface Props {
   saving: boolean;
   feedback: ReactNode;
   deviceNotice?: ReactNode;
+  openCopy?: ReactNode;
   conflict: boolean;
   onCancel?: () => void;
   onSubmit: (experiment: PurposeExperiment, remember: boolean) => void;
@@ -57,11 +59,12 @@ function normalized(experiment: PurposeExperiment) {
 }
 
 export default function ExperimentBuilder({
-  day, member, device, sessionOnly, initial, editing, saving, feedback, deviceNotice, conflict, onCancel, onSubmit,
+  day, member, device, sessionOnly, initial, editing, saving, feedback, deviceNotice, openCopy, conflict, onCancel, onSubmit,
 }: Props) {
   const [step, setStep] = useState(initial ? 2 : 0);
   const [draft, setDraft] = useState(() => startingDraft(day, initial, editing));
   const [remember, setRemember] = useState(false);
+  const [how, setHow] = useState<Continuation>("again");
   const counted = useRef(false);
   useEffect(() => {
     if (initial || device || onCancel) return;
@@ -134,6 +137,19 @@ export default function ExperimentBuilder({
                   }}>
                     Try a five-minute exercise to find clues
                   </button>
+                  <details>
+                    <summary className={underline}>Start from an example</summary>
+                    <ul>
+                      {guides.filter(({ starter }) => starter !== "notice").map(({ starter, question }) => (
+                        <li key={starter}>
+                          <button type="button" className={underline} onClick={() => {
+                            setDraft({ ...guideExperiment(day, "#try-" + starter)!, moment: draft.moment });
+                            go(2);
+                          }}>{question}</button>
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
                 </div>
               )}
               <Field label="What happened in that moment?" optional limit={600}
@@ -166,7 +182,7 @@ export default function ExperimentBuilder({
               <p className="path-lede">Choose something small enough to do once. Every suggestion is yours to change.</p>
               {initial?.review && !editing && (
                 <div className="path-help">
-                  <p>From your last review</p>
+                  <p>From your review</p>
                   <p className="path-writing">{initial.review.learning}</p>
                   {initial.review.decision === "adjust" && initial.fallback !== draft.action && (
                     <button type="button" className={underline} onClick={() => setDraft({
@@ -174,6 +190,14 @@ export default function ExperimentBuilder({
                     })}>Start with the smaller step</button>
                   )}
                 </div>
+              )}
+              {initial?.review?.decision === "keep" && !editing && (
+                <Choices label="How do you want to carry on?" large value={how}
+                  options={continuations.filter(({ value }) => value !== "longer" || initial.minutes < 30)}
+                  onChange={(value) => {
+                    setHow(value as Continuation);
+                    setDraft({ ...draft, ...continuePlan(initial, value as Continuation) });
+                  }} />
               )}
               <blockquote className="path-direction">{draft.direction}</blockquote>
               <Choices label="How much time can you give it?" value={String(draft.minutes)}
@@ -226,6 +250,7 @@ export default function ExperimentBuilder({
           {!member && !device && (
             <p className="path-hint">{remember ? "Your copy stays on this device." : "Nothing is saved when you leave unless you choose to keep a copy."}</p>
           )}
+          {step === 0 && openCopy}
         </form>
       </div>
       <aside className="path-margin">

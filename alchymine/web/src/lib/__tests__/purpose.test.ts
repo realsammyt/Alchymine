@@ -1,5 +1,9 @@
-import { audiences, ideasFor, newExperiment, noticingExperiment, reviseClues, strengths, values } from "@/lib/purposeIdeas";
-import { DeviceConflict, GUEST_PATH_KEY, deviceCopy, readDevicePath, saveDevicePath } from "@/lib/purposeStorage";
+import { guides } from "@/lib/guides";
+import { purposePatterns } from "@/lib/purposePatterns";
+import { pathCopy } from "@/lib/purposeExport";
+import type { PurposeCheckin, PurposeExperiment, PurposeReview } from "@/lib/purpose";
+import { audiences, continuations, continuePlan, guideExperiment, ideasFor, newExperiment, noticingExperiment, reviseClues, strengths, values } from "@/lib/purposeIdeas";
+import { DeviceConflict, GUEST_PATH_KEY, deviceCopy, readDevicePath, readPathFile, saveDevicePath } from "@/lib/purposeStorage";
 
 const day = "2028-02-25";
 const item = noticingExperiment(day);
@@ -50,6 +54,98 @@ describe("planning from clues", () => {
   it("handles free-text options without exceeding the API limits", () => {
     const ideas = ideasFor({ value: "v".repeat(80), strength: "s".repeat(80), audience: "a".repeat(80), minutes: 30 });
     for (const text of Object.values(ideas)) expect(text.length).toBeLessThanOrEqual(360);
+  });
+});
+
+describe("starting points and ways to carry on", () => {
+  it("opens every guide as a complete, savable plan", () => {
+    for (const { starter } of guides) {
+      const plan = guideExperiment(day, "#try-" + starter);
+      expect([starter, readDevicePath(JSON.stringify({ experiments: [plan] }))]).toEqual([starter, { experiments: [plan] }]);
+    }
+    expect(guideExperiment(day, "#try-unknown")).toBeNull();
+  });
+
+  it("keeps the direction and stays savable whichever way someone carries on", () => {
+    const plan = { ...item, direction: "My own words.", action: "My own action." };
+    for (const { value } of continuations) {
+      const next = { ...plan, ...continuePlan(plan, value) };
+      expect(next.direction).toBe("My own words.");
+      expect(readDevicePath(JSON.stringify({ experiments: [next] }))).toBeTruthy();
+    }
+    expect(continuePlan(plan, "longer")).toMatchObject({ minutes: 15, action: "My own action." });
+    expect(continuePlan({ ...plan, minutes: 15 }, "longer").minutes).toBe(30);
+    // A suggested action grows with the time. Going back restores the original.
+    expect(continuePlan(item, "longer").action).not.toBe(item.action);
+    expect(continuePlan(item, "again").action).toBe(item.action);
+  });
+});
+
+describe("looking across experiments", () => {
+  const entry = (energy: PurposeCheckin["energy"], date: number, outcome: PurposeCheckin["outcome"] = "tried"): PurposeCheckin =>
+    ({ day: "2028-03-0" + date, outcome, energy, note: "" });
+  const done = (patch: Partial<PurposeExperiment>, decision: PurposeReview["decision"] = "keep"): PurposeExperiment =>
+    ({ ...item, review: { day, decision, learning: "Lesson from " + (patch.action ?? "it") }, ...patch });
+
+  it("waits for two reviews and leaves an open experiment out", () => {
+    expect(purposePatterns({ experiments: [done({})] })).toBeNull();
+    expect(purposePatterns({ experiments: [done({}), item] })).toBeNull();
+    expect(purposePatterns({ experiments: [done({}), done({}), item] })?.reviewed).toBe(2);
+  });
+
+  it("counts repeated choices regardless of case and ignores one-offs", () => {
+    const { repeated } = purposePatterns({ experiments: [
+      done({ value: "Gardening", strength: "Listening", audience: "myself" }),
+      done({ value: "gardening ", strength: "Explaining", audience: "a friend" }),
+      done({ value: "Care", strength: "Organizing", audience: "a friend" }),
+    ] })!;
+    expect(repeated).toEqual([
+      { kind: "value", name: "gardening", count: 2 },
+      { kind: "audience", name: "a friend", count: 2 },
+    ]);
+  });
+
+  it("names an action only when more days added energy than took it", () => {
+    const result = purposePatterns({ experiments: [
+      done({ action: "mixed", checkins: [entry("more", 1), entry("less", 2)] }),
+      done({ action: "once", checkins: [entry("more", 3), entry(null, 4, "blocked")] }),
+      done({ action: "often", checkins: [entry("more", 5), entry("more", 6, "smaller"), entry("less", 7)] }),
+    ] })!;
+    expect(result.energy).toEqual([{ action: "often", days: 2 }, { action: "once", days: 1 }]);
+    expect(result.days).toEqual({ tried: 6, smaller: 1, blocked: 1 });
+  });
+
+  it("adds up an action carried into another week and counts each date once", () => {
+    const result = purposePatterns({ experiments: [
+      done({ action: "Draw", checkins: [entry("more", 1), entry("more", 2)] }),
+      done({ action: "draw ", checkins: [entry("more", 2), entry("more", 3)] }),
+    ] })!;
+    expect(result.energy).toEqual([{ action: "draw ", days: 3 }]);
+    expect(result.days.tried).toBe(3);
+  });
+
+  it("starts from the last experiment someone kept, or the latest if none were", () => {
+    const kept = done({ action: "kept" });
+    expect(purposePatterns({ experiments: [kept, done({ action: "let go" }, "release")] })!.base).toBe(kept);
+    const last = done({ action: "last" }, "adjust");
+    expect(purposePatterns({ experiments: [done({}, "release"), last] })!.base).toBe(last);
+  });
+});
+
+describe("a copy to open later", () => {
+  // jsdom has no Blob.text().
+  const file = (text: string, size = text.length) => ({ size, text: async () => text }) as File;
+
+  it("opens the same path again and refuses anything else", async () => {
+    expect(await readPathFile(file(pathCopy(path)))).toEqual(path);
+    expect(await readPathFile(file("My purpose path"))).toBeNull();
+    expect(await readPathFile(file(JSON.stringify({ ...path, extra: 1 })))).toBeNull();
+  });
+
+  it("does not read an oversized file", async () => {
+    const big = { size: 20_000_000, text: jest.fn() };
+    expect(await readPathFile(big as unknown as File)).toBeNull();
+    expect(big.text).not.toHaveBeenCalled();
   });
 });
 

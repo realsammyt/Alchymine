@@ -175,7 +175,62 @@ export function guideExperiment(day: string, hash: string): PurposeExperiment | 
       action: "Draw one object on the table for five minutes.", cue: "After breakfast",
       fallback: "Draw just the outline.", signal: "What did I notice that I usually rush past?",
     };
+    case "#try-chapter": return {
+      ...newExperiment(day), value: "Belonging", strength: "Noticing patterns", audience: "myself",
+      minutes: 15, direction: "I want to find out which part of my old days I’d like to keep.",
+      action: "List what an ordinary day used to give me. Circle one part and write down one place I could find it this week.",
+      cue: "After breakfast on my next free morning", fallback: "Name one thing I miss and one thing I don’t.",
+      signal: "Do I miss the thing itself, or who I was when I did it?",
+    };
+    case "#try-choose": return {
+      ...newExperiment(day), value: "Curiosity", strength: "Noticing patterns", audience: "myself",
+      minutes: 15, direction: "I want to find out which of two ideas I keep coming back to.",
+      action: "Spend fifteen minutes on a real piece of one idea. Give the other the same time on a different day.",
+      cue: "After dinner on my next free evening", fallback: "Do five minutes of whichever idea is next.",
+      signal: "Which one came to mind again without being asked?",
+    };
+    case "#try-help": return {
+      ...newExperiment(day), value: "Care", strength: "Listening", audience: "my community",
+      minutes: 15, direction: "I want to find a way to help that I could keep doing.",
+      action: "Ask one person what keeps getting in their way. Offer one small thing with a clear end.",
+      cue: "The next time I see a neighbour", fallback: "Write down one need I’ve noticed, the way that person would say it.",
+      signal: "What did they say was useful? Would I do it again at this size?",
+    };
     default: return null;
+  }
+}
+
+/** Ways to carry on after a review that ends in “Keep going”. */
+export const continuations = [
+  { value: "again", label: "The same again", hint: "One more week tells you more" },
+  { value: "longer", label: "Give it more time", hint: "Same idea, a longer sitting" },
+  { value: "together", label: "Bring someone in", hint: "See what changes with company" },
+  { value: "project", label: "Make something from it", hint: "Aim for one finished thing" },
+] as const;
+export type Continuation = typeof continuations[number]["value"];
+
+/** Editable starting text. The value, strength and direction stay as they were. */
+export function continuePlan(plan: PurposeExperiment, how: Continuation): Partial<PurposeExperiment> {
+  const { minutes, action, fallback, signal } = plan;
+  const same = { minutes, action, fallback, signal };
+  switch (how) {
+    case "again": return same;
+    case "longer": {
+      const next = reviseClues(plan, { minutes: minutes === 5 ? 15 : 30 });
+      return { ...same, minutes: next.minutes, action: next.action };
+    }
+    case "together": return {
+      ...same,
+      action: "Invite someone to join me, or show them what came of my last experiment. Ask what they’d like more of.",
+      fallback: "Write the message I’d send them.",
+      signal: "What changed when someone else was part of it?",
+    };
+    case "project": return {
+      minutes: 30,
+      action: "Choose one thing I could finish in a week or two using what I’ve learned. Do the first part now.",
+      fallback: "Write down what finished would look like.",
+      signal: "Do I still want to work on this now that there’s something to finish?",
+    };
   }
 }
 

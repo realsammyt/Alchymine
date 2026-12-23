@@ -20,7 +20,7 @@ export default function PrivacyPage() {
         <h2>Where your plan lives</h2>
         <p>As a guest, your words stay on the page unless you choose to save or download them. A browser copy stays on that device until you clear it or the browser removes it. Anyone using that browser profile can open it, even after sign-out. Avoid this option on a shared device.</p>
         <p>When you sign in, new plans and check-ins are saved to your account and encrypted in the database. Copying a guest plan to an empty account takes a separate confirmation. You can then remove the separate browser copy. The planner doesn’t send your writing to an AI service.</p>
-        <p>Open <Link href="/purpose">your path</Link> to download your history or choose “Clear my path”. Choose “Clear browser copy” separately to remove a guest copy. On a shared device you can start a separate plan without opening or changing the existing one. A downloaded text file includes your notes. Calendar files use a general prompt and a date. Files and events you’ve saved elsewhere are yours to remove.</p>
+        <p>Open <Link href="/purpose">your path</Link> to download your history or choose “Clear my path”. Choose “Clear browser copy” separately to remove a guest copy. On a shared device you can start a separate plan without opening or changing the existing one. The text download and the copy you can reopen both include your notes. Neither is encrypted. When you open a saved copy, the page reads it on your device. It isn’t uploaded unless you choose to copy it to your account. Calendar files use a general prompt with a date or time. Files and events you’ve saved elsewhere are yours to remove.</p>
       </section>
       <section>
         <h2>Assessment answers and reports</h2>

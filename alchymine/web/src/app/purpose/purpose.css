@@ -163,6 +163,7 @@
   text-align: left;
 }
 .path-link:hover { color: var(--paper); }
+.path-hint .path-link { display: inline; min-height: 0; padding: 0; }
 .path-remember { display: flex; gap: .8rem; align-items: flex-start; cursor: pointer; }
 .path-remember input { width: 1.3rem; height: 1.3rem; flex: 0 0 1.3rem; margin-top: .18rem; accent-color: var(--gold); }
 .path-remember small { display: block; }
@@ -204,6 +205,23 @@
 .path-evidence li { border-left: 2px solid var(--rule); padding-left: 1.25rem; margin-top: 1rem; }
 .path-evidence time { color: var(--sea); }
 .path-evidence li p, .path-evidence { margin-top: .5rem; }
+.path-help details li { list-style: none; }
+.path-help summary { cursor: pointer; }
+.path-help summary::before { content: "+"; margin-right: .45rem; }
+.path-help details[open] summary::before { content: "−"; }
+.path-file { position: relative; cursor: pointer; }
+.path-file:focus-within { outline: 2px solid var(--gold); outline-offset: 4px; }
+.path-remind { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; margin-block: .5rem 1rem; }
+.path-remind input { width: 10rem; color-scheme: dark; }
+.path-pairs > div { padding-block: .75rem; border-top: 1px solid var(--rule); }
+.path-pairs dt, .path-list small { color: var(--mist); font-size: max(14px, .94rem); }
+.path-pairs strong { color: var(--gold); }
+.path-list li { border-left: 2px solid var(--rule); padding-left: 1.25rem; margin-top: 1rem; }
+.path-list small { display: block; }
+.path-list .path-writing { color: var(--paper); }
+.path-list + .path-hint { margin-top: 1.25rem; }
+.path-thread { border-top: 1px solid var(--gold); padding-top: 2rem; }
+.path-paper { display: none; }
 @media (max-width: 900px) {
   .path-header { min-height: 72px; }
   .path-main { width: min(90%, 660px); }
@@ -228,4 +246,17 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .path-shell *, .path-options label > span { transition: none; }
+}
+@media print {
+  @page { margin: 18mm; }
+  body:has(.path-shell) { background: #fff; }
+  .path-shell { --paper: #111; --gold: #59400c; --mist: #333; --sea: #17504a; --rule: #999; background: none; min-height: 0; font-size: 12pt; }
+  .path-shell :is(.path-header, .path-margin, .path-actions, .path-notice, .path-problem, .path-reminder, .path-support, .path-privacy, .path-private, .path-history) { display: none; }
+  .path-main { width: 100%; padding: 0; }
+  .path-spread { display: block; padding: 0; }
+  .path-center { max-width: none; margin: 0; }
+  .path-plan { break-inside: avoid; }
+  .path-paper { display: block; }
+  .path-paper p { margin-top: 1.5rem; }
+  .path-paper hr { border-color: var(--rule); margin-top: 2.4rem; }
 }

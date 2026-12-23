@@ -1,5 +1,5 @@
 import type { PurposeExperiment, PurposePath } from "@/lib/purpose";
-import { purposeText, reviewCalendar } from "@/lib/purposeExport";
+import { purposeText, reminderCalendar, reviewCalendar } from "@/lib/purposeExport";
 
 function experiment(
   overrides: Partial<PurposeExperiment> = {},
@@ -183,5 +183,42 @@ describe("reviewCalendar", () => {
     expect(() => reviewCalendar("2026-12-08", new Date(NaN))).toThrow(
       RangeError,
     );
+  });
+});
+
+describe("reminderCalendar", () => {
+  const morning = new Date(2026, 11, 28, 7, 0);
+  const reminder = (to: string, time = "08:30", now = morning) =>
+    reminderCalendar(to, time, now).replace(/\r\n /g, "");
+
+  it("repeats daily at a floating local time and stops the day before the review", () => {
+    const ics = reminder("2027-01-04");
+    expect(ics).toContain("\r\nDTSTART:20261228T083000\r\n");
+    expect(ics).toContain("\r\nRRULE:FREQ=DAILY;COUNT=7\r\n");
+    expect(ics).toContain("\r\nBEGIN:VALARM\r\n");
+    expect(ics).toMatch(/END:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n$/);
+    expect(ics).not.toMatch(/URL|http|ATTENDEE|ORGANIZER/);
+  });
+
+  it("caps a distant review at the 90 check-ins an experiment can hold", () => {
+    expect(reminder("9999-12-30")).toContain("COUNT=90\r\n");
+  });
+
+  it("starts tomorrow once today's time has passed", () => {
+    const evening = new Date(2026, 11, 28, 20, 0);
+    const at = (time: string, to = "2027-01-04") => reminder(to, time, evening);
+    expect(at("07:45")).toContain("DTSTART:20261229T074500\r\nDURATION:PT15M\r\nRRULE:FREQ=DAILY;COUNT=6\r\n");
+    expect(at("20:00")).toContain("DTSTART:20261228T200000\r\n");
+    expect(() => at("07:45", "2026-12-29")).toThrow(RangeError);
+  });
+
+  it.each([
+    ["2026-12-28", "08:30"],
+    ["2026-12-27", "08:30"],
+    ["2027-01-04", ""],
+    ["2027-01-04", "24:00"],
+    ["2027-02-30", "08:30"],
+  ])("rejects a review on %p at %p", (to, time) => {
+    expect(() => reminder(to, time)).toThrow(RangeError);
   });
 });

@@ -3,7 +3,7 @@ import { notFound } from "next/navigation";
 import PublicCount from "@/components/public/PublicCount";
 import ShareLink from "@/components/public/ShareLink";
 import { guides } from "@/lib/guides";
-import { publicMetadata } from "@/lib/publicSite";
+import { publicMetadata, siteOrigin } from "@/lib/publicSite";
 import { exercises } from "./exercises";
 
 type Props = { params: Promise<{ slug: string }> };
@@ -29,9 +29,40 @@ export default async function GuidePage({ params }: Props) {
   const guide = findGuide((await params).slug);
   const content = exercises[guide.starter];
   const next = guides[(guides.indexOf(guide) + 1) % guides.length];
+  const url = `${siteOrigin}/guides/${guide.slug}`;
+  const structuredData = {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "Article",
+        headline: guide.title,
+        description: guide.description,
+        url,
+        mainEntityOfPage: { "@type": "WebPage", "@id": url },
+        image: `${siteOrigin}/share.png`,
+        articleSection: guide.topic,
+        inLanguage: "en",
+        publisher: { "@type": "Organization", name: "Alchymine", url: `${siteOrigin}/` },
+      },
+      {
+        "@type": "BreadcrumbList",
+        itemListElement: [
+          { "@type": "ListItem", position: 1, name: "Alchymine", item: `${siteOrigin}/` },
+          { "@type": "ListItem", position: 2, name: "Field guides", item: `${siteOrigin}/guides` },
+          { "@type": "ListItem", position: 3, name: guide.title, item: url },
+        ],
+      },
+    ],
+  };
 
   return (
     <article className="public-width guide-article">
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{
+          __html: JSON.stringify(structuredData).replace(/</g, "\\u003c"),
+        }}
+      />
       <PublicCount event="guide_view" page={guide.slug} />
       <Link href="/guides" className="public-link">← All field guides</Link>
       <div className="guide-heading">

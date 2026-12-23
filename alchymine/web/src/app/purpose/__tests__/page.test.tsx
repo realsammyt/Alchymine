@@ -392,3 +392,143 @@ it("revalidates an all-space strength when the choice step remounts", () => {
   click("Plan an experiment");
   expect(screen.getByLabelText("Add my own strength")).toBeVisible();
 });
+
+const kept = { ...experiment, checkins: [{ day, outcome: "tried", energy: "more", note: "" }],
+  review: { day, decision: "keep", learning: "I want company." } };
+const twoDone = { experiments: [kept, { ...kept, direction: "A later direction.", review: { ...kept.review, decision: "release", learning: "Not alone." } }] };
+const choose = (file: unknown) =>
+  fireEvent.change(screen.getByLabelText("Open a copy I saved"), { target: { files: [file] } });
+// jsdom has no Blob.text().
+const saveFile = (text: string) => ({ size: text.length, text: async () => text });
+
+it("turns what several experiments share into the next direction", async () => {
+  localStorage.setItem(GUEST_PATH_KEY, JSON.stringify(twoDone));
+  render(<PurposePage />);
+  click("Open my path");
+  click("Look across my experiments");
+  expect(screen.getByRole("heading", { level: 1 })).toHaveFocus();
+  expect(screen.getByText("Curiosity").parentElement).toHaveTextContent("Curiosity in 2 of 2");
+  expect(screen.getByText("I want company.")).toBeVisible();
+  expect(screen.getByText("Not alone.")).toBeVisible();
+  const sentence = screen.getByLabelText("The direction I want to follow now");
+  expect(sentence).toHaveValue(experiment.direction);
+  fireEvent.change(sentence, { target: { value: "  Learn alongside people.  " } });
+  click("Plan a step in this direction");
+  expect(screen.getByText("Learn alongside people.")).toBeVisible();
+  radio(/Bring someone in/);
+  expect(screen.getByLabelText("One action")).toHaveValue(
+    "Invite someone to join me, or show them what came of my last experiment. Ask what they’d like more of.",
+  );
+  radio(/The same again/);
+  expect(screen.getByLabelText("One action")).toHaveValue(experiment.action);
+  radio(/Give it more time/);
+  expect(screen.getByRole("radio", { name: "15 min" })).toBeChecked();
+  click("Start my experiment");
+  await screen.findByText(/Experiment 3/);
+  const { experiments } = JSON.parse(localStorage.getItem(GUEST_PATH_KEY)!);
+  expect(experiments).toHaveLength(3);
+  expect(experiments.slice(0, 2)).toEqual(twoDone.experiments);
+  expect(experiments[2]).toMatchObject({
+    direction: "Learn alongside people.", minutes: 15, start_day: day, checkins: [], review: null,
+  });
+});
+
+it("lets someone look back mid-experiment without starting another", () => {
+  localStorage.setItem(GUEST_PATH_KEY, JSON.stringify({ experiments: [...twoDone.experiments, experiment] }));
+  render(<PurposePage />);
+  click("Open my path");
+  click("Look across my experiments");
+  expect(screen.queryByText("Plan a step in this direction")).toBeNull();
+  click("Back to my path");
+  expect(button("Check in")).toBeVisible();
+});
+
+it("starts from a worked example and keeps the moment already written", () => {
+  render(<PurposePage />);
+  fill(/What happened in that moment/, "The last day at work");
+  click("Who am I now that things have changed?");
+  expect(screen.getByDisplayValue(/ordinary day used to give me/)).toBe(screen.getByLabelText("One action"));
+  expect(screen.getByText("The last day at work")).toBeVisible();
+});
+
+it("carries a guest path to another device in a file, without saving or sending it", async () => {
+  localStorage.setItem(GUEST_PATH_KEY, raw);
+  const { unmount } = render(<PurposePage />);
+  click("Open my path");
+  fireEvent.click(screen.getAllByRole("button", { name: "Save a copy to open later" })[0]);
+  const [name, , text] = jest.mocked(download).mock.lastCall!;
+  expect(name).toBe("my-purpose-path.json");
+  unmount();
+  localStorage.clear();
+  render(<PurposePage />);
+  choose(saveFile("My purpose path"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(/couldn’t open that file/);
+  choose(saveFile(text));
+  expect(await screen.findByText(experiment.moment)).toBeVisible();
+  expect(button("Keep in this browser")).toBeVisible();
+  expect(localStorage.getItem(GUEST_PATH_KEY)).toBeNull();
+  expect(savePurpose).not.toHaveBeenCalled();
+});
+
+it("replaces an older path on this device only after someone confirms", async () => {
+  localStorage.setItem(GUEST_PATH_KEY, raw);
+  render(<PurposePage />);
+  click("Open my path");
+  choose(saveFile(JSON.stringify(twoDone)));
+  await screen.findByText("Replace the path that’s open?");
+  expect(screen.getByText("A later direction.")).toBeVisible();
+  expect(localStorage.getItem(GUEST_PATH_KEY)).toBe(raw);
+  click("Cancel");
+  expect(screen.getByText(experiment.moment)).toBeVisible();
+  choose(saveFile(JSON.stringify(twoDone)));
+  await screen.findByText("Replace the path that’s open?");
+  click("Save a copy to open later");
+  expect(JSON.parse(jest.mocked(download).mock.lastCall![2] as string)).toEqual(path);
+  click("Replace my path");
+  await screen.findByText("Not alone.");
+  expect(JSON.parse(localStorage.getItem(GUEST_PATH_KEY)!)).toEqual(twoDone);
+  expect(savePurpose).not.toHaveBeenCalled();
+});
+
+it("never replaces a path that changed in another tab", async () => {
+  localStorage.setItem(GUEST_PATH_KEY, raw);
+  render(<PurposePage />);
+  click("Open my path");
+  choose(saveFile(JSON.stringify(twoDone)));
+  await screen.findByText("Replace the path that’s open?");
+  const newer = raw.replace(experiment.moment, "newer guest copy");
+  localStorage.setItem(GUEST_PATH_KEY, newer);
+  click("Replace my path");
+  expect(await screen.findByRole("alert")).toHaveTextContent(/newer copy/);
+  expect(localStorage.getItem(GUEST_PATH_KEY)).toBe(newer);
+});
+
+it("previews a member's file before copying it and leaves a separate browser copy alone", async () => {
+  mockMember = "a";
+  jest.mocked(getPurpose).mockResolvedValue(empty);
+  jest.mocked(savePurpose).mockResolvedValue(saved);
+  localStorage.setItem(GUEST_PATH_KEY, "someone else's copy");
+  render(<PurposePage />);
+  await screen.findByText("Choose one value");
+  choose(saveFile(raw));
+  await screen.findByText("Copy this path to your account?");
+  expect(savePurpose).not.toHaveBeenCalled();
+  expect(screen.queryByText("Clear browser copy")).toBeNull();
+  click("Copy to my account");
+  await screen.findByText(experiment.moment);
+  expect(savePurpose).toHaveBeenCalledWith("a", null, path);
+  expect(localStorage.getItem(GUEST_PATH_KEY)).toBe("someone else's copy");
+});
+
+it("adds a daily reminder that never names the plan", async () => {
+  render(<PurposePage />);
+  chooseStarter();
+  click("Start my experiment");
+  fireEvent.change(await screen.findByLabelText("A daily nudge until then"), { target: { value: "23:59" } });
+  click("Add daily reminder");
+  const [name, , text] = jest.mocked(download).mock.lastCall!;
+  expect(name).toBe("daily-reminder.ics");
+  expect(text).toContain("T235900");
+  expect(text).toContain("COUNT=7");
+  expect(text).not.toContain(experiment.action);
+});

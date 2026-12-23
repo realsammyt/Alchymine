@@ -23,11 +23,34 @@ export default function PricingPage() {
           <ul>
             <li>A private planning exercise you can edit</li>
             <li>Check-ins and a review to decide what comes next</li>
-            <li>A text download and a calendar reminder</li>
+            <li>A look across your experiments for what keeps coming back</li>
+            <li>A plan you can print, download or open on another device</li>
+            <li>Calendar reminders that leave your plan out</li>
             <li><Link className="public-link" href="/guides">Free field guides</Link></li>
           </ul>
-          <p className="public-small">Keep a browser copy if you want to return later. With an invitation, a free account adds saving across devices and a summary after 20 assessment questions. You can skip the birth details.</p>
         </div>
+      </section>
+      <section className="keep-options" aria-labelledby="keep-title">
+        <h2 id="keep-title">Choose where your plan lives</h2>
+        <p>All four are free. You can start with one and move to another.</p>
+        <dl>
+          <div>
+            <dt>On paper</dt>
+            <dd>Follow a <Link className="public-link" href="/guides">field guide</Link> with a pen, or print your plan with room to write on it.</dd>
+          </div>
+          <div>
+            <dt>In this browser</dt>
+            <dd>Come back to it on the same device. Anyone using this browser can open it, so skip this on a shared one.</dd>
+          </div>
+          <div>
+            <dt>In a file you keep</dt>
+            <dd>Save a copy and open it on any device, with no account. Changes don’t sync, so save a fresh copy when you move.</dd>
+          </div>
+          <div>
+            <dt>In a beta account</dt>
+            <dd>Sign in anywhere and pick up where you left off. You need <a className="public-link" href="#access">an invitation</a>. You can also get a summary from 20 assessment questions, with no birth details.</dd>
+          </div>
+        </dl>
       </section>
       <section id="plans" aria-labelledby="offers-title">
         <h2 id="offers-title">What we’re considering</h2>

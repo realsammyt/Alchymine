@@ -12,7 +12,7 @@ const outcomes = {
   blocked: "Something got in the way",
 };
 const energyLabels = { more: "More energy", same: "About the same", less: "Less energy" };
-const decisions = { keep: "Keep going", adjust: "Change something", release: "Set it aside" };
+export const decisions = { keep: "Keep going", adjust: "Change something", release: "Set it aside" };
 
 function choices(labels: Record<string, string>) {
   return Object.entries(labels).map(([value, label]) => ({ value, label }));

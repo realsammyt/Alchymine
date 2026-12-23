@@ -4,18 +4,20 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { useAuth } from "@/lib/AuthContext";
 import { draftFromIdea, ideaText, takeIdea, type Idea } from "@/lib/assessmentIdeas";
-import { EXPERIMENT_LIMIT } from "@/lib/purposeStorage";
+import { EXPERIMENT_LIMIT, readPathFile } from "@/lib/purposeStorage";
+import { purposePatterns } from "@/lib/purposePatterns";
 import { localDayKey } from "@/lib/localDay";
 import { capturePublicArrival, countPublicEvent } from "@/lib/publicMetrics";
 import type { PurposeExperiment, PurposePath } from "@/lib/purpose";
 import { usePurposePath } from "@/components/purpose/usePurposePath";
 import ExperimentBuilder from "@/components/purpose/ExperimentBuilder";
 import { PageTitle, PathHeader, Problem, primary, subtle, underline } from "@/components/purpose/PurposeUi";
-import PlanView, { BackupCopy, TextCopy } from "@/components/purpose/PlanView";
+import PlanView, { BackupCopy, OpenCopy, PortableCopy, TextCopy } from "@/components/purpose/PlanView";
+import Patterns from "@/components/purpose/Patterns";
 import { CheckIn, Review } from "@/components/purpose/Reflection";
 import "./purpose.css";
 
-type View = "plan" | "fresh" | "next" | "idea" | "edit" | "entry" | "review" | "remove" | "remove-device" | "import";
+type View = "plan" | "across" | "fresh" | "next" | "idea" | "edit" | "entry" | "review" | "remove" | "remove-device" | "import" | "replace";
 
 function Workspace({ userId }: { userId: string | null }) {
   const { status, path, raw, openDevice, startSeparate, sessionOnly, removeBrowserCopy, commit, saving, problem, conflict, clearProblem, attempted } = usePurposePath(userId);
@@ -25,6 +27,8 @@ function Workspace({ userId }: { userId: string | null }) {
   const [notice, setNotice] = useState("");
   const [idea, setIdea] = useState<Idea>();
   const [importing, setImporting] = useState<PurposePath | null>(null);
+  const [fromFile, setFromFile] = useState(false);
+  const [seed, setSeed] = useState<PurposeExperiment>();
   const current = path?.experiments.at(-1);
   const member = !!userId;
   const opened = useRef(false);
@@ -95,6 +99,20 @@ function Workspace({ userId }: { userId: string | null }) {
     }
   }
 
+  async function openFile(file: File) {
+    const copy = await readPathFile(file);
+    if (!copy) return false;
+    if (member || path) {
+      setImporting(copy);
+      setFromFile(true);
+      show(member ? "import" : "replace");
+      return true;
+    }
+    if (!await commit(copy)) return false;
+    show("plan", "Your copy is open on this page. The file hasn’t changed.");
+    return true;
+  }
+
   const feedback = (
     <Problem message={problem} conflict={conflict}>
       {attempted && <TextCopy path={attempted} label="Download attempted save with notes" />}
@@ -106,6 +124,7 @@ function Workspace({ userId }: { userId: string | null }) {
       There’s a separate guest path in this browser. Only open it if it’s yours.{" "}
       <button type="button" className={underline} disabled={saving || conflict} onClick={() => {
         setImporting(openDevice());
+        setFromFile(false);
         show("import");
       }}>Preview my browser copy</button>
       {path && <button type="button" className={underline} disabled={saving || conflict} onClick={() => show("remove-device")}>Clear browser copy</button>}
@@ -176,7 +195,8 @@ function Workspace({ userId }: { userId: string | null }) {
           <blockquote className="path-direction">{importing.experiments.at(-1)?.direction}</blockquote>
           <p>{path
             ? "Your account already has a path. You can download this browser copy without replacing your account’s work."
-            : "Only copy your own work. This will save the plan and all its notes to your account. You can clear the separate browser copy afterwards."}</p>
+            : "Only copy your own work. This will save the plan and all its notes to your account. " + (fromFile
+              ? "The file stays where it is." : "You can clear the separate browser copy afterwards.")}</p>
           <TextCopy path={importing} />
           {feedback}
         </>
@@ -186,13 +206,30 @@ function Workspace({ userId }: { userId: string | null }) {
       </>}
       <div className="path-actions">
         {importing && !path && <button type="button" className={primary} disabled={saving || conflict} onClick={async () => {
-          if (await commit(importing, false, true)) {
+          if (await commit(importing, false, !fromFile)) {
             setIdea(undefined);
-            show("plan", "Copied to your account. The browser copy is separate.");
+            show("plan", fromFile ? "Copied to your account. The file hasn’t changed." : "Copied to your account. The browser copy is separate.");
           }
         }}>Copy to my account</button>}
-        {raw !== null && <button type="button" className={underline} disabled={saving} onClick={() => show("remove-device")}>Clear browser copy</button>}
+        {raw !== null && !fromFile && <button type="button" className={underline} disabled={saving} onClick={() => show("remove-device")}>Clear browser copy</button>}
         <button type="button" className={subtle} disabled={saving} onClick={() => show("plan")}>Cancel</button>
+      </div>
+    </div>
+  );
+
+  if (path && importing && view === "replace") return (
+    <div className="path-center path-stack">
+      <PageTitle>Replace the path that’s open?</PageTitle>
+      <p>The file’s latest direction is:</p>
+      <blockquote className="path-direction">{importing.experiments.at(-1)?.direction}</blockquote>
+      <p>Opening it will permanently replace the path {device ? "saved in this browser" : "on this page"}, including its check-ins and past experiments. The two can’t be combined. Save a copy of the current one first if you might want it.</p>
+      <PortableCopy path={path} />
+      {feedback}
+      <div className="path-actions">
+        <button type="button" className={primary} disabled={saving} onClick={() => show("plan")}>Cancel</button>
+        <button type="button" className={subtle} disabled={saving || conflict} onClick={async () => {
+          if (await commit(importing)) show("plan", "Your copy is open. The file hasn’t changed.");
+        }}>Replace my path</button>
       </div>
     </div>
   );
@@ -202,6 +239,15 @@ function Workspace({ userId }: { userId: string | null }) {
       {view === "entry" ? <CheckIn {...shared} day={entryDay} experiment={current} />
         : <Review {...shared} day={day} experiment={current} />}
     </div>
+  );
+
+  const patterns = path && purposePatterns(path);
+  if (patterns && view === "across") return (
+    <Patterns patterns={patterns} onBack={() => show("plan")}
+      onPlan={current?.review && path.experiments.length < EXPERIMENT_LIMIT ? (experiment) => {
+        setSeed(experiment);
+        show("next");
+      } : undefined} />
   );
 
   const draft = idea && (!path || view === "idea") ? draftFromIdea(day, idea) : undefined;
@@ -232,7 +278,9 @@ function Workspace({ userId }: { userId: string | null }) {
             onCheckIn={(date) => { setEntryDay(date); show("entry"); }}
             onReview={() => show("review")}
             onEdit={() => show("edit")}
-            onNext={(fresh) => show(fresh ? "fresh" : "next")}
+            onNext={(fresh) => { setSeed(undefined); show(fresh ? "fresh" : "next"); }}
+            onOpen={openFile}
+            onLookAcross={patterns ? () => show("across") : undefined}
             onRemove={() => show("remove")}
             onKeep={sessionOnly ? undefined : async () => {
               if (await commit(path, true)) show("plan", "Saved in this browser.");
@@ -247,8 +295,9 @@ function Workspace({ userId }: { userId: string | null }) {
             {...shared} day={day} member={member} device={device}
             sessionOnly={sessionOnly}
             deviceNotice={!path ? deviceNotice : null}
+            openCopy={!path && <OpenCopy onOpen={openFile} />}
             onCancel={path ? shared.onCancel : undefined}
-            initial={draft ?? (view === "fresh" ? undefined : current)}
+            initial={draft ?? (view === "fresh" ? undefined : view === "next" ? seed ?? current : current)}
             editing={view === "edit"}
           />
         </>
