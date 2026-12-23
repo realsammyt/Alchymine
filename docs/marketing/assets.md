@@ -4,7 +4,7 @@
 
 ## Reproduce the share card
 
-From `tests/e2e`, install the locked dependencies with `npm ci --ignore-scripts` and the bundled Chromium shell with `npm run install-browser`. Run `node build-social.cjs`. The [offline builder](../../tests/e2e/build-social.cjs) also accepts an output PNG path for comparing a candidate before replacing the public card. Build from the full-quality illustration, then reduce the 1.2 MB result to a 256-color PNG before publishing it. Check the crop and legibility, then keep the Open Graph description and the growth dashboard's alt text in sync.
+From `tests/e2e`, install the locked dependencies with `npm ci --ignore-scripts` and the bundled Chromium shell with `npm run install-browser`. Run `node build-social.cjs`. The [offline builder](../../tests/e2e/build-social.cjs) also accepts an output PNG path for comparing a candidate before replacing the public card. The builder reads the public illustration, so first restore the full-quality one with `git restore --source 6654f10 -- alchymine/web/public/purpose-path.webp`. Afterwards run `git restore alchymine/web/public/purpose-path.webp` to put the compressed copy back, and reduce the 1.2 MB card to a 256-color PNG before publishing it. Check the crop and legibility, then keep the Open Graph description and the growth dashboard's alt text in sync.
 
 ## Print worksheets
 
